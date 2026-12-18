@@ -1,0 +1,526 @@
+"""Self-contained PyTorch mixed-precision training loop with atomic checkpoint resume."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import math
+import os
+import time
+from collections.abc import Iterator
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+from torch.utils.data import DataLoader
+
+from nocturne.data.dataset import PianoSequenceDataset
+from nocturne.generate import resolve_device
+from nocturne.model import ModelConfig, PianoTransformer
+from nocturne.tokenizer import TokenizerConfig
+
+
+@dataclass(frozen=True)
+class TrainConfig:
+    """Hyperparameters and runtime settings for PianoTransformer pretraining."""
+
+    token_dir: str
+    output_dir: str
+    model_preset: str = "base"
+    context_length: int = 1024
+    stride: int | None = None
+    pitch_shift_range: int = 6
+    batch_size: int = 16
+    grad_accum_steps: int = 4
+    max_steps: int = 3000
+    learning_rate: float = 3e-4
+    min_lr: float = 3e-5
+    warmup_steps: int = 200
+    weight_decay: float = 0.1
+    beta1: float = 0.9
+    beta2: float = 0.95
+    grad_clip: float = 1.0
+    precision: str = "auto"
+    eval_interval: int = 200
+    eval_max_batches: int | None = 50
+    log_interval: int = 20
+    save_interval: int = 200
+    num_workers: int = 2
+    seed: int = 42
+    device: str = "auto"
+
+    def __post_init__(self) -> None:
+        if self.context_length < 1:
+            raise ValueError(f"context_length must be >= 1, got {self.context_length}")
+        if self.batch_size < 1:
+            raise ValueError(f"batch_size must be >= 1, got {self.batch_size}")
+        if self.grad_accum_steps < 1:
+            raise ValueError(f"grad_accum_steps must be >= 1, got {self.grad_accum_steps}")
+        if self.max_steps < 1:
+            raise ValueError(f"max_steps must be >= 1, got {self.max_steps}")
+        if self.learning_rate <= 0.0:
+            raise ValueError(f"learning_rate must be > 0, got {self.learning_rate}")
+        if self.min_lr < 0.0 or self.min_lr > self.learning_rate:
+            raise ValueError(
+                f"min_lr ({self.min_lr}) must be in [0, learning_rate={self.learning_rate}]"
+            )
+        if self.warmup_steps < 0:
+            raise ValueError(f"warmup_steps must be >= 0, got {self.warmup_steps}")
+        if self.grad_clip < 0.0:
+            raise ValueError(f"grad_clip must be >= 0, got {self.grad_clip}")
+        if self.precision not in ("auto", "fp32", "fp16", "bf16"):
+            raise ValueError(
+                f"precision must be one of auto/fp32/fp16/bf16, got '{self.precision}'"
+            )
+        if self.eval_interval < 1 or self.log_interval < 1 or self.save_interval < 1:
+            raise ValueError("eval_interval, log_interval, and save_interval must be >= 1")
+        if self.eval_max_batches is not None and self.eval_max_batches < 1:
+            raise ValueError(f"eval_max_batches must be >= 1, got {self.eval_max_batches}")
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any]) -> TrainConfig:
+        return cls(**payload)
+
+
+@dataclass(frozen=True)
+class TrainResult:
+    """Summary returned after training finishes."""
+
+    final_step: int
+    best_val_loss: float
+    last_train_loss: float | None
+    last_val_loss: float | None
+    latest_checkpoint: Path
+    best_checkpoint: Path | None
+    metrics_path: Path
+    param_count: int
+
+
+def get_lr(step: int, config: TrainConfig) -> float:
+    """Compute learning rate with linear warmup followed by cosine decay."""
+    if config.warmup_steps > 0 and step < config.warmup_steps:
+        return config.learning_rate * float(step + 1) / float(config.warmup_steps)
+    if step >= config.max_steps:
+        return config.min_lr
+
+    decay_steps = max(1, config.max_steps - config.warmup_steps)
+    progress = float(step - config.warmup_steps) / float(decay_steps)
+    cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+    return config.min_lr + cosine * (config.learning_rate - config.min_lr)
+
+
+def resolve_precision(precision: str, device: torch.device) -> tuple[torch.dtype | None, bool]:
+    """Resolve autocast dtype and whether GradScaler should be enabled."""
+    if device.type == "cuda":
+        if precision == "auto":
+            if torch.cuda.is_bf16_supported():
+                return torch.bfloat16, False
+            return torch.float16, True
+        if precision == "bf16":
+            return torch.bfloat16, False
+        if precision == "fp16":
+            return torch.float16, True
+        return None, False
+
+    if precision in ("auto", "fp32"):
+        return None, False
+    if precision == "bf16":
+        return torch.bfloat16, False
+    raise ValueError(f"Precision '{precision}' is only supported on CUDA devices")
+
+
+def _create_grad_scaler(device_type: str, enabled: bool) -> Any:
+    amp_scaler = getattr(torch.amp, "GradScaler", None)
+    if amp_scaler is not None:
+        return amp_scaler(device_type, enabled=enabled)
+    return torch.cuda.amp.GradScaler(enabled=enabled)
+
+
+def _autocast_context(device: torch.device, dtype: torch.dtype | None) -> Any:
+    if dtype is None:
+        return contextlib.nullcontext()
+    return torch.amp.autocast(device_type=device.type, dtype=dtype)
+
+
+def save_checkpoint(
+    path: str | Path,
+    *,
+    model: PianoTransformer,
+    optimizer: torch.optim.Optimizer,
+    scaler: Any,
+    step: int,
+    best_val_loss: float,
+    tokenizer_config: TokenizerConfig,
+    train_config: TrainConfig,
+) -> Path:
+    """Atomically save a full training checkpoint (model, optimizer, scaler, configs)."""
+    dest = Path(path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    payload = {
+        "model_state_dict": model.state_dict(),
+        "optimizer_state_dict": optimizer.state_dict(),
+        "scaler_state_dict": scaler.state_dict() if scaler.is_enabled() else None,
+        "step": int(step),
+        "best_val_loss": float(best_val_loss),
+        "model_config": model.config.to_dict(),
+        "tokenizer_config": tokenizer_config.to_dict(),
+        "train_config": train_config.to_dict(),
+    }
+
+    tmp_path = dest.with_name(dest.name + ".tmp")
+    torch.save(payload, tmp_path)
+    os.replace(tmp_path, dest)
+    return dest
+
+
+def load_checkpoint(path: str | Path, map_location: str | torch.device) -> dict[str, Any]:
+    """Load a serialized training checkpoint dictionary from disk."""
+    ckpt_path = Path(path)
+    if not ckpt_path.is_file():
+        raise FileNotFoundError(f"Checkpoint not found: {ckpt_path}")
+    checkpoint = torch.load(ckpt_path, map_location=map_location, weights_only=False)
+    if not isinstance(checkpoint, dict):
+        raise TypeError(f"Expected dict checkpoint in {ckpt_path}, got {type(checkpoint).__name__}")
+    return checkpoint
+
+
+def evaluate(
+    model: PianoTransformer,
+    val_loader: DataLoader[tuple[torch.Tensor, torch.Tensor]],
+    device: torch.device,
+    autocast_dtype: torch.dtype | None,
+    max_batches: int | None = None,
+) -> dict[str, float]:
+    """Compute token-weighted validation cross-entropy loss and perplexity."""
+    was_training = model.training
+    model.eval()
+    pad_id = model.config.pad_token_id
+
+    total_loss = 0.0
+    total_tokens = 0
+    batches_evaluated = 0
+
+    with torch.no_grad():
+        for input_ids, target_ids in val_loader:
+            input_ids = input_ids.to(device, non_blocking=device.type == "cuda")
+            target_ids = target_ids.to(device, non_blocking=device.type == "cuda")
+
+            valid_tokens = int((target_ids != pad_id).sum().item())
+            if valid_tokens == 0:
+                continue
+
+            with _autocast_context(device, autocast_dtype):
+                _, loss = model(input_ids, targets=target_ids)
+            assert loss is not None
+
+            total_loss += float(loss.item()) * valid_tokens
+            total_tokens += valid_tokens
+            batches_evaluated += 1
+
+            if max_batches is not None and batches_evaluated >= max_batches:
+                break
+
+    if was_training:
+        model.train()
+
+    if total_tokens == 0:
+        return {"val_loss": float("inf"), "val_ppl": float("inf"), "val_tokens": 0.0}
+
+    mean_loss = total_loss / total_tokens
+    return {
+        "val_loss": mean_loss,
+        "val_ppl": math.exp(min(mean_loss, 20.0)),
+        "val_tokens": float(total_tokens),
+    }
+
+
+def _cycle_batches(
+    loader: DataLoader[tuple[torch.Tensor, torch.Tensor]],
+) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
+    while True:
+        yield from loader
+
+
+def _append_metric(metrics_path: Path, record: dict[str, Any]) -> None:
+    with metrics_path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record) + "\n")
+
+
+def _seed_everything(seed: int) -> None:
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def train(
+    train_config: TrainConfig,
+    *,
+    model_config: ModelConfig | None = None,
+    resume_from: str | Path | None = None,
+) -> TrainResult:
+    """Run mixed-precision causal LM training with periodic eval and atomic checkpoints."""
+    device = resolve_device(train_config.device)
+    autocast_dtype, use_scaler = resolve_precision(train_config.precision, device)
+    _seed_everything(train_config.seed)
+
+    output_dir = Path(train_config.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    metrics_path = output_dir / "metrics.jsonl"
+    latest_path = output_dir / "latest.pt"
+    best_path = output_dir / "best.pt"
+
+    train_dataset = PianoSequenceDataset(
+        token_dir=train_config.token_dir,
+        split="train",
+        context_length=train_config.context_length,
+        stride=train_config.stride,
+        pitch_shift_range=train_config.pitch_shift_range,
+        seed=train_config.seed,
+    )
+    val_dataset = PianoSequenceDataset(
+        token_dir=train_config.token_dir,
+        split="validation",
+        context_length=train_config.context_length,
+        stride=train_config.context_length,
+        pitch_shift_range=0,
+    )
+    if len(train_dataset) == 0:
+        raise ValueError(f"Training dataset at {train_config.token_dir} produced 0 chunks")
+
+    tokenizer_config = train_dataset.metadata.tokenizer_config
+    vocab_size = train_dataset.metadata.vocab_size
+
+    checkpoint: dict[str, Any] | None = None
+    if resume_from is not None:
+        checkpoint = load_checkpoint(resume_from, map_location=device)
+        ckpt_tok_cfg = TokenizerConfig.from_dict(checkpoint["tokenizer_config"])
+        if ckpt_tok_cfg != tokenizer_config:
+            raise ValueError("Checkpoint tokenizer_config does not match dataset tokenizer_config")
+        ckpt_model_cfg = ModelConfig.from_dict(checkpoint["model_config"])
+        if model_config is not None and model_config != ckpt_model_cfg:
+            raise ValueError("Explicit model_config does not match checkpoint model_config")
+        resolved_model_config = ckpt_model_cfg
+    elif model_config is not None:
+        resolved_model_config = model_config
+    else:
+        resolved_model_config = ModelConfig.from_preset(
+            train_config.model_preset,
+            vocab_size=vocab_size,
+            max_seq_len=train_config.context_length,
+        )
+
+    if resolved_model_config.vocab_size != vocab_size:
+        raise ValueError(
+            f"Model vocab_size ({resolved_model_config.vocab_size}) does not match "
+            f"dataset vocab_size ({vocab_size})"
+        )
+    if train_config.context_length > resolved_model_config.max_seq_len:
+        raise ValueError(
+            f"context_length ({train_config.context_length}) exceeds "
+            f"model max_seq_len ({resolved_model_config.max_seq_len})"
+        )
+
+    model = PianoTransformer(resolved_model_config).to(device)
+    optimizer = model.configure_optimizers(
+        weight_decay=train_config.weight_decay,
+        learning_rate=train_config.learning_rate,
+        betas=(train_config.beta1, train_config.beta2),
+        device_type=device.type,
+    )
+    scaler = _create_grad_scaler(device.type, enabled=use_scaler)
+
+    start_step = 0
+    best_val_loss = float("inf")
+    if checkpoint is not None:
+        model.load_state_dict(checkpoint["model_state_dict"])
+        optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+        if checkpoint.get("scaler_state_dict") is not None and scaler.is_enabled():
+            scaler.load_state_dict(checkpoint["scaler_state_dict"])
+        start_step = int(checkpoint["step"])
+        best_val_loss = float(checkpoint.get("best_val_loss", float("inf")))
+
+    param_count = model.count_parameters()
+    precision_label = str(autocast_dtype).replace("torch.", "") if autocast_dtype else "fp32"
+    print(
+        f"Training PianoTransformer ({param_count:,} params) on {device} "
+        f"[precision={precision_label}, scaler={scaler.is_enabled()}]",
+        flush=True,
+    )
+    print(
+        f"Data: train={len(train_dataset):,} chunks, val={len(val_dataset):,} chunks | "
+        f"ctx={train_config.context_length}, batch={train_config.batch_size}x"
+        f"{train_config.grad_accum_steps} | steps={start_step}->{train_config.max_steps}",
+        flush=True,
+    )
+
+    pin_memory = device.type == "cuda"
+    loader_generator = torch.Generator()
+    loader_generator.manual_seed(train_config.seed + start_step)
+
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=train_config.batch_size,
+        shuffle=True,
+        num_workers=train_config.num_workers,
+        pin_memory=pin_memory,
+        drop_last=len(train_dataset) >= train_config.batch_size,
+        generator=loader_generator,
+    )
+    val_loader = DataLoader(
+        val_dataset,
+        batch_size=train_config.batch_size,
+        shuffle=False,
+        num_workers=train_config.num_workers,
+        pin_memory=pin_memory,
+    )
+
+    batch_iter = _cycle_batches(train_loader)
+    model.train()
+
+    last_train_loss: float | None = None
+    last_val_loss: float | None = None
+    best_saved = best_path.is_file()
+    interval_start = time.perf_counter()
+    interval_tokens = 0
+    pad_id = model.config.pad_token_id
+
+    for step in range(start_step + 1, train_config.max_steps + 1):
+        lr = get_lr(step - 1, train_config)
+        for group in optimizer.param_groups:
+            group["lr"] = lr
+
+        optimizer.zero_grad(set_to_none=True)
+        accum_loss = 0.0
+        step_tokens = 0
+
+        for _ in range(train_config.grad_accum_steps):
+            input_ids, target_ids = next(batch_iter)
+            input_ids = input_ids.to(device, non_blocking=pin_memory)
+            target_ids = target_ids.to(device, non_blocking=pin_memory)
+            step_tokens += int((target_ids != pad_id).sum().item())
+
+            with _autocast_context(device, autocast_dtype):
+                _, loss = model(input_ids, targets=target_ids)
+                assert loss is not None
+                scaled_loss = loss / train_config.grad_accum_steps
+
+            accum_loss += float(loss.item()) / train_config.grad_accum_steps
+            scaler.scale(scaled_loss).backward()
+
+        scaler.unscale_(optimizer)
+        if train_config.grad_clip > 0.0:
+            grad_norm = float(
+                torch.nn.utils.clip_grad_norm_(model.parameters(), train_config.grad_clip).item()
+            )
+        else:
+            grad_norm = 0.0
+
+        scaler.step(optimizer)
+        scaler.update()
+
+        last_train_loss = accum_loss
+        interval_tokens += step_tokens
+
+        is_last_step = step == train_config.max_steps
+        if step % train_config.log_interval == 0 or step == start_step + 1 or is_last_step:
+            elapsed = max(1e-6, time.perf_counter() - interval_start)
+            tok_per_sec = interval_tokens / elapsed
+            print(
+                f"step={step:>5d}/{train_config.max_steps} | "
+                f"loss={accum_loss:.4f} | lr={lr:.2e} | grad_norm={grad_norm:.2f} | "
+                f"tok/s={tok_per_sec:,.0f} | dt={elapsed:.2f}s",
+                flush=True,
+            )
+            _append_metric(
+                metrics_path,
+                {
+                    "type": "train",
+                    "step": step,
+                    "loss": round(accum_loss, 6),
+                    "lr": lr,
+                    "grad_norm": round(grad_norm, 4),
+                    "tokens_per_sec": round(tok_per_sec, 1),
+                    "elapsed_sec": round(elapsed, 3),
+                },
+            )
+            interval_start = time.perf_counter()
+            interval_tokens = 0
+
+        should_eval = step % train_config.eval_interval == 0 or is_last_step
+        should_save = step % train_config.save_interval == 0 or should_eval
+
+        if should_eval and len(val_dataset) > 0:
+            eval_metrics = evaluate(
+                model,
+                val_loader,
+                device=device,
+                autocast_dtype=autocast_dtype,
+                max_batches=train_config.eval_max_batches,
+            )
+            val_loss = eval_metrics["val_loss"]
+            val_ppl = eval_metrics["val_ppl"]
+            last_val_loss = val_loss
+            improved = val_loss < best_val_loss
+            if improved:
+                best_val_loss = val_loss
+
+            print(
+                f"[eval] step={step:>5d} | val_loss={val_loss:.4f} | "
+                f"val_ppl={val_ppl:.2f} | best_val_loss={best_val_loss:.4f}"
+                + (" *" if improved else ""),
+                flush=True,
+            )
+            _append_metric(
+                metrics_path,
+                {
+                    "type": "eval",
+                    "step": step,
+                    "val_loss": round(val_loss, 6),
+                    "val_ppl": round(val_ppl, 4),
+                    "best_val_loss": round(best_val_loss, 6),
+                    "val_tokens": int(eval_metrics["val_tokens"]),
+                },
+            )
+
+            if improved:
+                save_checkpoint(
+                    best_path,
+                    model=model,
+                    optimizer=optimizer,
+                    scaler=scaler,
+                    step=step,
+                    best_val_loss=best_val_loss,
+                    tokenizer_config=tokenizer_config,
+                    train_config=train_config,
+                )
+                best_saved = True
+
+        if should_save:
+            save_checkpoint(
+                latest_path,
+                model=model,
+                optimizer=optimizer,
+                scaler=scaler,
+                step=step,
+                best_val_loss=best_val_loss,
+                tokenizer_config=tokenizer_config,
+                train_config=train_config,
+            )
+
+    return TrainResult(
+        final_step=max(start_step, train_config.max_steps),
+        best_val_loss=best_val_loss,
+        last_train_loss=last_train_loss,
+        last_val_loss=last_val_loss,
+        latest_checkpoint=latest_path,
+        best_checkpoint=best_path if best_saved else None,
+        metrics_path=metrics_path,
+        param_count=param_count,
+    )

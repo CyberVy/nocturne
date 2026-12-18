@@ -11,9 +11,9 @@ __pycache__/
 .ruff_cache/
 
 # Data, model checkpoints & generated audio/midi artifacts
-data/
-checkpoints/
-outputs/
+/data/
+/checkpoints/
+/outputs/
 *.pt
 *.pth
 *.ckpt

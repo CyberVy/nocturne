@@ -1,0 +1,166 @@
+"""CLI entry point for PianoTransformer mixed-precision training and resume."""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+from typing import Any
+
+from nocturne.data.dataset import load_dataset_metadata
+from nocturne.model import MODEL_PRESETS, ModelConfig
+from nocturne.train import TrainConfig, train
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Train PianoTransformer from scratch on tokenized MAESTRO shards."
+    )
+    parser.add_argument(
+        "--token-dir",
+        type=Path,
+        default=Path("data/tokens"),
+        help="Directory containing tokenized uint16 shards and metadata.json.",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=Path("checkpoints/phase1_baseline"),
+        help="Directory for latest.pt, best.pt, and metrics.jsonl.",
+    )
+    parser.add_argument(
+        "--preset",
+        choices=sorted(MODEL_PRESETS),
+        default="base",
+        help="Named model size preset (default: base, ~19.6M params).",
+    )
+    parser.add_argument("--d-model", type=int, default=None, help="Override preset d_model.")
+    parser.add_argument("--n-heads", type=int, default=None, help="Override preset n_heads.")
+    parser.add_argument("--n-layers", type=int, default=None, help="Override preset n_layers.")
+    parser.add_argument("--d-ff", type=int, default=None, help="Override preset d_ff.")
+    parser.add_argument("--dropout", type=float, default=None, help="Override preset dropout.")
+    parser.add_argument(
+        "--context-length",
+        type=int,
+        default=1024,
+        help="Sequence context window length in tokens (default: 1024).",
+    )
+    parser.add_argument(
+        "--stride",
+        type=int,
+        default=None,
+        help="Chunk stride on train split (default: equal to context-length).",
+    )
+    parser.add_argument(
+        "--pitch-shift-range",
+        type=int,
+        default=6,
+        help="Train-only random pitch transposition range in semitones (default: 6).",
+    )
+    parser.add_argument("--batch-size", type=int, default=16, help="Micro-batch size.")
+    parser.add_argument(
+        "--grad-accum-steps",
+        type=int,
+        default=4,
+        help="Gradient accumulation steps per optimizer update.",
+    )
+    parser.add_argument("--max-steps", type=int, default=3000, help="Total optimizer steps.")
+    parser.add_argument("--lr", type=float, default=3e-4, help="Peak learning rate.")
+    parser.add_argument("--min-lr", type=float, default=3e-5, help="Final cosine decay LR.")
+    parser.add_argument("--warmup-steps", type=int, default=200, help="Linear warmup steps.")
+    parser.add_argument("--weight-decay", type=float, default=0.1, help="AdamW weight decay.")
+    parser.add_argument("--grad-clip", type=float, default=1.0, help="Max gradient L2 norm.")
+    parser.add_argument(
+        "--precision",
+        choices=("auto", "fp32", "fp16", "bf16"),
+        default="auto",
+        help="Mixed-precision mode (default: auto).",
+    )
+    parser.add_argument("--eval-interval", type=int, default=200, help="Steps between val evals.")
+    parser.add_argument(
+        "--eval-max-batches",
+        type=int,
+        default=50,
+        help="Max validation batches per eval (0 for full validation split).",
+    )
+    parser.add_argument("--log-interval", type=int, default=20, help="Steps between train logs.")
+    parser.add_argument(
+        "--save-interval",
+        type=int,
+        default=200,
+        help="Steps between latest.pt checkpoints.",
+    )
+    parser.add_argument("--num-workers", type=int, default=2, help="DataLoader worker processes.")
+    parser.add_argument("--seed", type=int, default=42, help="Random seed.")
+    parser.add_argument("--device", default="auto", help="Device: auto, cuda, mps, or cpu.")
+    parser.add_argument(
+        "--resume",
+        type=Path,
+        default=None,
+        help="Path to an existing checkpoint (.pt) to resume training from.",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+
+    eval_max_batches = None if args.eval_max_batches == 0 else args.eval_max_batches
+    train_config = TrainConfig(
+        token_dir=str(args.token_dir),
+        output_dir=str(args.output_dir),
+        model_preset=args.preset,
+        context_length=args.context_length,
+        stride=args.stride,
+        pitch_shift_range=args.pitch_shift_range,
+        batch_size=args.batch_size,
+        grad_accum_steps=args.grad_accum_steps,
+        max_steps=args.max_steps,
+        learning_rate=args.lr,
+        min_lr=args.min_lr,
+        warmup_steps=args.warmup_steps,
+        weight_decay=args.weight_decay,
+        grad_clip=args.grad_clip,
+        precision=args.precision,
+        eval_interval=args.eval_interval,
+        eval_max_batches=eval_max_batches,
+        log_interval=args.log_interval,
+        save_interval=args.save_interval,
+        num_workers=args.num_workers,
+        seed=args.seed,
+        device=args.device,
+    )
+
+    model_config: ModelConfig | None = None
+    if args.resume is None:
+        overrides: dict[str, Any] = {}
+        if args.d_model is not None:
+            overrides["d_model"] = args.d_model
+        if args.n_heads is not None:
+            overrides["n_heads"] = args.n_heads
+        if args.n_layers is not None:
+            overrides["n_layers"] = args.n_layers
+        if args.d_ff is not None:
+            overrides["d_ff"] = args.d_ff
+        if args.dropout is not None:
+            overrides["dropout"] = args.dropout
+
+        if overrides:
+            metadata = load_dataset_metadata(args.token_dir)
+            model_config = ModelConfig.from_preset(
+                args.preset,
+                vocab_size=metadata.vocab_size,
+                max_seq_len=args.context_length,
+                **overrides,
+            )
+
+    result = train(train_config, model_config=model_config, resume_from=args.resume)
+    print(
+        f"Done! final_step={result.final_step} | best_val_loss={result.best_val_loss:.4f} | "
+        f"latest={result.latest_checkpoint} | best={result.best_checkpoint}",
+        flush=True,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
