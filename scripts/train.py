@@ -25,7 +25,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--output-dir",
         type=Path,
         default=Path("checkpoints/phase1_baseline"),
-        help="Directory for latest.pt, best.pt, and metrics.jsonl.",
+        help="Directory for latest.pt, best.pt, best_inference.pt, and metrics.jsonl.",
     )
     parser.add_argument(
         "--preset",
@@ -41,8 +41,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--context-length",
         type=int,
-        default=1024,
-        help="Sequence context window length in tokens (default: 1024).",
+        default=None,
+        help="Sequence context window length in tokens (default: preset max_seq_len).",
     )
     parser.add_argument(
         "--stride",
@@ -55,6 +55,17 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=6,
         help="Train-only random pitch transposition range in semitones (default: 6).",
+    )
+    parser.add_argument(
+        "--random-crop",
+        action="store_true",
+        help="Enable train-only random-offset window cropping.",
+    )
+    parser.add_argument(
+        "--bos-sample-prob",
+        type=float,
+        default=0.0,
+        help="Probability of BOS-anchored crop when --random-crop is enabled (default: 0.0).",
     )
     parser.add_argument("--batch-size", type=int, default=16, help="Micro-batch size.")
     parser.add_argument(
@@ -98,6 +109,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Path to an existing checkpoint (.pt) to resume training from.",
     )
+    parser.add_argument(
+        "--auto-resume",
+        action="store_true",
+        help="Automatically resume from <output-dir>/latest.pt if it exists.",
+    )
     return parser
 
 
@@ -105,13 +121,21 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
 
     eval_max_batches = None if args.eval_max_batches == 0 else args.eval_max_batches
+    context_length = (
+        args.context_length
+        if args.context_length is not None
+        else int(MODEL_PRESETS[args.preset]["max_seq_len"])
+    )
     train_config = TrainConfig(
         token_dir=str(args.token_dir),
         output_dir=str(args.output_dir),
         model_preset=args.preset,
-        context_length=args.context_length,
+        context_length=context_length,
         stride=args.stride,
         pitch_shift_range=args.pitch_shift_range,
+        random_crop=args.random_crop,
+        bos_sample_prob=args.bos_sample_prob,
+        auto_resume=args.auto_resume,
         batch_size=args.batch_size,
         grad_accum_steps=args.grad_accum_steps,
         max_steps=args.max_steps,
@@ -130,8 +154,11 @@ def main(argv: list[str] | None = None) -> int:
         device=args.device,
     )
 
+    will_resume = args.resume is not None or (
+        args.auto_resume and (args.output_dir / "latest.pt").is_file()
+    )
     model_config: ModelConfig | None = None
-    if args.resume is None:
+    if not will_resume:
         overrides: dict[str, Any] = {}
         if args.d_model is not None:
             overrides["d_model"] = args.d_model
@@ -149,14 +176,15 @@ def main(argv: list[str] | None = None) -> int:
             model_config = ModelConfig.from_preset(
                 args.preset,
                 vocab_size=metadata.vocab_size,
-                max_seq_len=args.context_length,
+                max_seq_len=context_length,
                 **overrides,
             )
 
     result = train(train_config, model_config=model_config, resume_from=args.resume)
     print(
         f"Done! final_step={result.final_step} | best_val_loss={result.best_val_loss:.4f} | "
-        f"latest={result.latest_checkpoint} | best={result.best_checkpoint}",
+        f"latest={result.latest_checkpoint} | best={result.best_checkpoint} | "
+        f"best_inference={result.best_inference_checkpoint}",
         flush=True,
     )
     return 0

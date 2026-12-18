@@ -32,6 +32,9 @@ class TrainConfig:
     context_length: int = 1024
     stride: int | None = None
     pitch_shift_range: int = 6
+    random_crop: bool = False
+    bos_sample_prob: float = 0.0
+    auto_resume: bool = False
     batch_size: int = 16
     grad_accum_steps: int = 4
     max_steps: int = 3000
@@ -78,6 +81,10 @@ class TrainConfig:
             raise ValueError("eval_interval, log_interval, and save_interval must be >= 1")
         if self.eval_max_batches is not None and self.eval_max_batches < 1:
             raise ValueError(f"eval_max_batches must be >= 1, got {self.eval_max_batches}")
+        if not (0.0 <= self.bos_sample_prob <= 1.0):
+            raise ValueError(
+                f"bos_sample_prob must be in [0.0, 1.0], got {self.bos_sample_prob}"
+            )
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -99,6 +106,7 @@ class TrainResult:
     best_checkpoint: Path | None
     metrics_path: Path
     param_count: int
+    best_inference_checkpoint: Path | None = None
 
 
 def get_lr(step: int, config: TrainConfig) -> float:
@@ -177,6 +185,103 @@ def save_checkpoint(
     torch.save(payload, tmp_path)
     os.replace(tmp_path, dest)
     return dest
+
+
+def _convert_state_dict_for_inference(
+    state_dict: dict[str, torch.Tensor],
+    dtype: torch.dtype,
+) -> dict[str, torch.Tensor]:
+    if not dtype.is_floating_point:
+        raise ValueError(f"Inference checkpoint dtype must be floating-point, got {dtype}")
+    compact_state_dict: dict[str, torch.Tensor] = {}
+    for key, tensor in state_dict.items():
+        if tensor.is_floating_point():
+            compact_state_dict[key] = tensor.detach().to(device="cpu", dtype=dtype)
+        else:
+            compact_state_dict[key] = tensor.detach().to(device="cpu")
+    return compact_state_dict
+
+
+def _write_inference_checkpoint(
+    path: str | Path,
+    *,
+    state_dict: dict[str, torch.Tensor],
+    model_config: ModelConfig,
+    tokenizer_config: TokenizerConfig,
+    step: int,
+    best_val_loss: float,
+    dtype: torch.dtype,
+) -> Path:
+    dest = Path(path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    payload = {
+        "checkpoint_type": "inference",
+        "weights_dtype": str(dtype).replace("torch.", ""),
+        "model_state_dict": _convert_state_dict_for_inference(state_dict, dtype),
+        "model_config": model_config.to_dict(),
+        "tokenizer_config": tokenizer_config.to_dict(),
+        "step": int(step),
+        "best_val_loss": float(best_val_loss),
+    }
+
+    tmp_path = dest.with_name(dest.name + ".tmp")
+    torch.save(payload, tmp_path)
+    os.replace(tmp_path, dest)
+    return dest
+
+
+def save_inference_checkpoint(
+    path: str | Path,
+    *,
+    model: PianoTransformer,
+    step: int,
+    best_val_loss: float,
+    tokenizer_config: TokenizerConfig,
+    dtype: torch.dtype = torch.float16,
+) -> Path:
+    """Atomically save a compact weights-only checkpoint for generation/inference."""
+    return _write_inference_checkpoint(
+        path,
+        state_dict=model.state_dict(),
+        model_config=model.config,
+        tokenizer_config=tokenizer_config,
+        step=step,
+        best_val_loss=best_val_loss,
+        dtype=dtype,
+    )
+
+
+def export_inference_checkpoint(
+    source_path: str | Path,
+    output_path: str | Path,
+    *,
+    dtype: torch.dtype = torch.float16,
+) -> Path:
+    """Convert a full training checkpoint into a compact weights-only inference checkpoint."""
+    checkpoint = load_checkpoint(source_path, map_location="cpu")
+    for required_key in ("model_state_dict", "model_config"):
+        if required_key not in checkpoint:
+            raise KeyError(
+                f"Source checkpoint {source_path} is missing required key '{required_key}'"
+            )
+
+    model_config = ModelConfig.from_dict(checkpoint["model_config"])
+    raw_tokenizer_config = checkpoint.get("tokenizer_config")
+    tokenizer_config = (
+        TokenizerConfig.from_dict(raw_tokenizer_config)
+        if raw_tokenizer_config is not None
+        else TokenizerConfig()
+    )
+    return _write_inference_checkpoint(
+        output_path,
+        state_dict=checkpoint["model_state_dict"],
+        model_config=model_config,
+        tokenizer_config=tokenizer_config,
+        step=int(checkpoint.get("step", 0)),
+        best_val_loss=float(checkpoint.get("best_val_loss", float("inf"))),
+        dtype=dtype,
+    )
 
 
 def load_checkpoint(path: str | Path, map_location: str | torch.device) -> dict[str, Any]:
@@ -275,14 +380,25 @@ def train(
     metrics_path = output_dir / "metrics.jsonl"
     latest_path = output_dir / "latest.pt"
     best_path = output_dir / "best.pt"
+    best_inference_path = output_dir / "best_inference.pt"
 
+    effective_resume_from = resume_from
+    if effective_resume_from is None and train_config.auto_resume and latest_path.is_file():
+        effective_resume_from = latest_path
+        print(f"Auto-resuming from existing checkpoint: {latest_path}", flush=True)
+
+    # With num_workers > 0, let DataLoader seed each worker's PyTorch RNG uniquely from
+    # loader_generator so workers do not duplicate random crops or pitch transpositions.
+    dataset_seed = train_config.seed if train_config.num_workers == 0 else None
     train_dataset = PianoSequenceDataset(
         token_dir=train_config.token_dir,
         split="train",
         context_length=train_config.context_length,
         stride=train_config.stride,
         pitch_shift_range=train_config.pitch_shift_range,
-        seed=train_config.seed,
+        seed=dataset_seed,
+        random_crop=train_config.random_crop,
+        bos_sample_prob=train_config.bos_sample_prob,
     )
     val_dataset = PianoSequenceDataset(
         token_dir=train_config.token_dir,
@@ -298,8 +414,8 @@ def train(
     vocab_size = train_dataset.metadata.vocab_size
 
     checkpoint: dict[str, Any] | None = None
-    if resume_from is not None:
-        checkpoint = load_checkpoint(resume_from, map_location=device)
+    if effective_resume_from is not None:
+        checkpoint = load_checkpoint(effective_resume_from, map_location=device)
         ckpt_tok_cfg = TokenizerConfig.from_dict(checkpoint["tokenizer_config"])
         if ckpt_tok_cfg != tokenizer_config:
             raise ValueError("Checkpoint tokenizer_config does not match dataset tokenizer_config")
@@ -353,12 +469,37 @@ def train(
         f"[precision={precision_label}, scaler={scaler.is_enabled()}]",
         flush=True,
     )
+    crop_label = (
+        f", random_crop=True(bos={train_config.bos_sample_prob:.2f})"
+        if train_config.random_crop
+        else ""
+    )
     print(
         f"Data: train={len(train_dataset):,} chunks, val={len(val_dataset):,} chunks | "
-        f"ctx={train_config.context_length}, batch={train_config.batch_size}x"
+        f"ctx={train_config.context_length}{crop_label}, batch={train_config.batch_size}x"
         f"{train_config.grad_accum_steps} | steps={start_step}->{train_config.max_steps}",
         flush=True,
     )
+
+    best_saved = best_path.is_file()
+    best_inference_saved = best_inference_path.is_file()
+    if start_step >= train_config.max_steps:
+        print(
+            f"Checkpoint already at step {start_step} >= max_steps ({train_config.max_steps}); "
+            "nothing to train.",
+            flush=True,
+        )
+        return TrainResult(
+            final_step=start_step,
+            best_val_loss=best_val_loss,
+            last_train_loss=None,
+            last_val_loss=None,
+            latest_checkpoint=latest_path,
+            best_checkpoint=best_path if best_saved else None,
+            metrics_path=metrics_path,
+            param_count=param_count,
+            best_inference_checkpoint=best_inference_path if best_inference_saved else None,
+        )
 
     pin_memory = device.type == "cuda"
     loader_generator = torch.Generator()
@@ -386,7 +527,6 @@ def train(
 
     last_train_loss: float | None = None
     last_val_loss: float | None = None
-    best_saved = best_path.is_file()
     interval_start = time.perf_counter()
     interval_tokens = 0
     pad_id = model.config.pad_token_id
@@ -500,7 +640,15 @@ def train(
                     tokenizer_config=tokenizer_config,
                     train_config=train_config,
                 )
+                save_inference_checkpoint(
+                    best_inference_path,
+                    model=model,
+                    step=step,
+                    best_val_loss=best_val_loss,
+                    tokenizer_config=tokenizer_config,
+                )
                 best_saved = True
+                best_inference_saved = True
 
         if should_save:
             save_checkpoint(
@@ -523,4 +671,5 @@ def train(
         best_checkpoint=best_path if best_saved else None,
         metrics_path=metrics_path,
         param_count=param_count,
+        best_inference_checkpoint=best_inference_path if best_inference_saved else None,
     )

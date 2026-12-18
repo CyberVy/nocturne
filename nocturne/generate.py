@@ -2,12 +2,14 @@
 
 Strictly decoupled from audio rendering: this module loads a PianoTransformer
 checkpoint, encodes optional MIDI prompts, runs autoregressive sampling
-(temperature, top-k, top-p, sliding-window context cropping, PAD masking,
+(incremental KV caching, repetition penalty, consecutive time-shift capping,
+temperature, top-k, top-p, sliding-window context cropping, PAD masking,
 and EOS early stopping), and returns token sequences ready for MIDI decoding.
 """
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -16,7 +18,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
-from nocturne.model import ModelConfig, PianoTransformer
+from nocturne.model import KVCache, ModelConfig, PianoTransformer
 from nocturne.tokenizer import (
     BOS_TOKEN_ID,
     EOS_TOKEN_ID,
@@ -35,6 +37,10 @@ class GenerationConfig:
     temperature: float = 1.0
     top_k: int | None = None
     top_p: float | None = None
+    repetition_penalty: float = 1.0
+    repetition_window: int = 64
+    max_consecutive_time_shifts: int | None = None
+    use_cache: bool = True
     seed: int | None = None
     allow_eos: bool = True
     eos_token_id: int = EOS_TOKEN_ID
@@ -51,6 +57,17 @@ class GenerationConfig:
             raise ValueError(f"top_k must be >= 1 when set, got {self.top_k}")
         if self.top_p is not None and not (0.0 < self.top_p <= 1.0):
             raise ValueError(f"top_p must be in (0.0, 1.0], got {self.top_p}")
+        if not math.isfinite(self.repetition_penalty) or self.repetition_penalty < 1.0:
+            raise ValueError(
+                f"repetition_penalty must be finite and >= 1.0, got {self.repetition_penalty}"
+            )
+        if self.repetition_window < 1:
+            raise ValueError(f"repetition_window must be >= 1, got {self.repetition_window}")
+        if self.max_consecutive_time_shifts is not None and self.max_consecutive_time_shifts < 1:
+            raise ValueError(
+                "max_consecutive_time_shifts must be >= 1 when set, "
+                f"got {self.max_consecutive_time_shifts}"
+            )
         if self.eos_token_id < 0:
             raise ValueError(f"eos_token_id must be >= 0, got {self.eos_token_id}")
         if self.pad_token_id < 0:
@@ -135,6 +152,56 @@ def encode_prompt_midi(
     if max_tokens is not None:
         tokens = tokens[:max_tokens]
     return tokens
+
+
+def apply_repetition_penalty(
+    logits: torch.Tensor,
+    recent_tokens: torch.Tensor,
+    penalty: float,
+) -> torch.Tensor:
+    """Apply sign-aware CTRL / HuggingFace repetition penalty over unique recent tokens.
+
+    For each unique token ID present in ``recent_tokens`` (per row in the batch):
+      - positive logits are divided by ``penalty``
+      - non-positive logits are multiplied by ``penalty``
+    """
+    if not math.isfinite(penalty) or penalty < 1.0:
+        raise ValueError(f"repetition_penalty must be finite and >= 1.0, got {penalty}")
+    if penalty == 1.0 or recent_tokens.numel() == 0:
+        return logits
+
+    if logits.ndim == 1 and recent_tokens.ndim == 1:
+        penalized = logits.to(dtype=torch.float32).clone()
+        unique_tokens = recent_tokens.unique()
+        scores = penalized[unique_tokens]
+        penalized[unique_tokens] = torch.where(scores > 0, scores / penalty, scores * penalty)
+        return penalized
+
+    if logits.ndim != 2 or recent_tokens.ndim != 2 or logits.size(0) != recent_tokens.size(0):
+        raise ValueError(
+            "Expected matching 1D or 2D (batch, ...) tensors, got "
+            f"logits={tuple(logits.shape)} and recent_tokens={tuple(recent_tokens.shape)}"
+        )
+
+    penalized = logits.to(dtype=torch.float32).clone()
+    for row_idx in range(penalized.size(0)):
+        unique_tokens = recent_tokens[row_idx].unique()
+        scores = penalized[row_idx, unique_tokens]
+        penalized[row_idx, unique_tokens] = torch.where(
+            scores > 0, scores / penalty, scores * penalty
+        )
+    return penalized
+
+
+def _count_trailing_time_shifts(
+    sequences: torch.Tensor,
+    ts_start: int,
+    ts_end: int,
+) -> torch.Tensor:
+    """Count trailing consecutive time-shift tokens for each sequence in the batch."""
+    is_ts = (sequences >= ts_start) & (sequences < ts_end)
+    rev_non_ts = (~is_ts).flip(dims=[1])
+    return (rev_non_ts.to(dtype=torch.long).cumsum(dim=1) == 0).sum(dim=1)
 
 
 def filter_logits(
@@ -268,11 +335,14 @@ def generate_tokens(
     *,
     num_samples: int = 1,
     device: str | torch.device | None = None,
+    tokenizer: PianoTokenizer | None = None,
 ) -> list[list[int]]:
     """Generate one or more MIDI token sequences autoregressively.
 
-    Handles sequences longer than ``model.config.max_seq_len`` via sliding-window
-    cropping, always masks ``config.pad_token_id``, and stops early once every
+    Uses incremental KV caching when ``config.use_cache=True`` (resetting and
+    re-prefilling a half-window context if generation exceeds ``max_seq_len``),
+    supports CTRL repetition penalty and per-sequence consecutive time-shift
+    capping, always masks ``config.pad_token_id``, and stops early once every
     sequence in the batch emits ``config.eos_token_id`` (when ``allow_eos=True``).
     """
     cfg = config or GenerationConfig()
@@ -292,6 +362,20 @@ def generate_tokens(
         device=resolved_device,
     )
 
+    ts_start: int | None = None
+    ts_end: int | None = None
+    consecutive_ts: torch.Tensor | None = None
+    if cfg.max_consecutive_time_shifts is not None:
+        active_tokenizer = tokenizer if tokenizer is not None else PianoTokenizer()
+        ts_start = active_tokenizer.time_shift_offset
+        ts_end = active_tokenizer.pedal_off_id
+        if ts_end > vocab_size:
+            raise ValueError(
+                f"Time-shift token range [{ts_start}, {ts_end}) exceeds "
+                f"model vocab_size ({vocab_size})"
+            )
+        consecutive_ts = _count_trailing_time_shifts(sequences, ts_start, ts_end)
+
     generator: torch.Generator | None = None
     if cfg.seed is not None:
         generator = torch.Generator(device=resolved_device)
@@ -302,13 +386,53 @@ def generate_tokens(
     finished = torch.zeros(batch_size, dtype=torch.bool, device=resolved_device)
     end_lengths = torch.full((batch_size,), -1, dtype=torch.long, device=resolved_device)
 
+    kv_cache: KVCache | None = None
+    cache_len = 0
+
     was_training = model.training
     model.eval()
     try:
         for step in range(cfg.max_new_tokens):
-            context = sequences[:, -max_seq_len:]
-            logits, _ = model(context)
+            if cfg.use_cache:
+                if kv_cache is None:
+                    context = sequences[:, -max_seq_len:]
+                    logits, _, kv_cache = model(context, use_cache=True)
+                    cache_len = context.size(1)
+                elif cache_len >= max_seq_len:
+                    keep_len = max(1, max_seq_len // 2)
+                    context = sequences[:, -keep_len:]
+                    logits, _, kv_cache = model(context, use_cache=True)
+                    cache_len = context.size(1)
+                else:
+                    logits, _, kv_cache = model(
+                        sequences[:, -1:],
+                        kv_cache=kv_cache,
+                        use_cache=True,
+                    )
+                    cache_len += 1
+            else:
+                context = sequences[:, -max_seq_len:]
+                logits, _ = model(context)
+
             next_logits = logits[:, -1, :]
+
+            if cfg.repetition_penalty > 1.0:
+                recent = sequences[:, -cfg.repetition_window :]
+                next_logits = apply_repetition_penalty(
+                    next_logits, recent, cfg.repetition_penalty
+                )
+
+            if consecutive_ts is not None:
+                assert (
+                    ts_start is not None
+                    and ts_end is not None
+                    and cfg.max_consecutive_time_shifts is not None
+                )
+                blocked_rows = consecutive_ts >= cfg.max_consecutive_time_shifts
+                next_logits = next_logits.clone()
+                next_logits[:, ts_start:ts_end] = next_logits[:, ts_start:ts_end].masked_fill(
+                    blocked_rows.unsqueeze(1), float("-inf")
+                )
 
             forbidden: list[int] = [cfg.pad_token_id]
             if not cfg.allow_eos or step < cfg.min_new_tokens:
@@ -324,6 +448,14 @@ def generate_tokens(
             )
             next_tokens = torch.where(finished.unsqueeze(1), cfg.pad_token_id, next_tokens)
             sequences = torch.cat([sequences, next_tokens], dim=1)
+
+            if consecutive_ts is not None:
+                assert ts_start is not None and ts_end is not None
+                sampled_ids = next_tokens.squeeze(1)
+                is_ts = (sampled_ids >= ts_start) & (sampled_ids < ts_end)
+                consecutive_ts = torch.where(
+                    is_ts, consecutive_ts + 1, torch.zeros_like(consecutive_ts)
+                )
 
             if cfg.allow_eos:
                 newly_finished = (~finished) & (next_tokens.squeeze(1) == cfg.eos_token_id)

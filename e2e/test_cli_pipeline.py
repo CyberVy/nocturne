@@ -1,7 +1,8 @@
-"""Black-box E2E CLI pipeline test: tokenize -> train -> resume -> generate."""
+"""Black-box E2E CLI pipeline tests: tokenize -> train -> resume -> export -> generate -> evaluate."""
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -204,3 +205,169 @@ def test_tokenize_train_resume_generate_cli_pipeline(tmp_path: Path) -> None:
         "cpu",
     )
     _assert_valid_midi(cont_out, require_notes=True)
+
+
+def test_phase1_5_modern_pipeline_export_and_evaluate_cli(tmp_path: Path) -> None:
+    maestro_root = _create_mini_maestro(tmp_path / "maestro")
+    token_dir = tmp_path / "tokens"
+    ckpt_dir = tmp_path / "checkpoints_modern"
+
+    # 1) Tokenize MAESTRO splits via CLI.
+    _run_cli(
+        "scripts/tokenize_maestro.py",
+        "--data-dir",
+        str(maestro_root),
+        "--output-dir",
+        str(token_dir),
+    )
+
+    # 2) Train modern_base (RoPE + RMSNorm + SwiGLU) with --random-crop on CPU.
+    common_modern_args = [
+        "--token-dir",
+        str(token_dir),
+        "--output-dir",
+        str(ckpt_dir),
+        "--preset",
+        "modern_base",
+        "--d-model",
+        "64",
+        "--n-heads",
+        "4",
+        "--n-layers",
+        "2",
+        "--d-ff",
+        "128",
+        "--context-length",
+        "32",
+        "--random-crop",
+        "--bos-sample-prob",
+        "0.1",
+        "--batch-size",
+        "2",
+        "--grad-accum-steps",
+        "1",
+        "--eval-interval",
+        "2",
+        "--eval-max-batches",
+        "2",
+        "--log-interval",
+        "1",
+        "--save-interval",
+        "2",
+        "--num-workers",
+        "0",
+        "--precision",
+        "fp32",
+        "--device",
+        "cpu",
+    ]
+    train_proc = _run_cli("scripts/train.py", *common_modern_args, "--max-steps", "2")
+    assert "final_step=2" in train_proc.stdout
+    best_ckpt = ckpt_dir / "best.pt"
+    best_inf_ckpt = ckpt_dir / "best_inference.pt"
+    assert (ckpt_dir / "latest.pt").is_file()
+    assert best_ckpt.is_file()
+    assert best_inf_ckpt.is_file()
+    assert best_inf_ckpt.stat().st_size < best_ckpt.stat().st_size
+
+    # 3) Auto-resume from latest.pt without explicit --resume.
+    resume_proc = _run_cli(
+        "scripts/train.py",
+        *common_modern_args,
+        "--auto-resume",
+        "--max-steps",
+        "4",
+    )
+    assert "final_step=4" in resume_proc.stdout
+
+    # 4) Standalone compact FP16 weight export CLI.
+    exported_ckpt = tmp_path / "exported_fp16.pt"
+    _run_cli(
+        "scripts/export_weights.py",
+        "--checkpoint",
+        str(best_ckpt),
+        "--output",
+        str(exported_ckpt),
+        "--dtype",
+        "fp16",
+    )
+    assert exported_ckpt.is_file()
+    assert exported_ckpt.stat().st_size < best_ckpt.stat().st_size
+
+    # 5) Generate directly from compact FP16 best_inference.pt with KV cache,
+    #    sliding-window reset (max_new_tokens > context_length), and sampling guards.
+    gen_dir = tmp_path / "modern_out"
+    gen_proc = _run_cli(
+        "scripts/generate.py",
+        "--checkpoint",
+        str(best_inf_ckpt),
+        "--output",
+        str(gen_dir),
+        "--num-samples",
+        "2",
+        "--max-new-tokens",
+        "40",
+        "--no-eos",
+        "--temperature",
+        "0.9",
+        "--top-p",
+        "0.95",
+        "--repetition-penalty",
+        "1.15",
+        "--repetition-window",
+        "32",
+        "--max-consecutive-time-shifts",
+        "3",
+        "--seed",
+        "19",
+        "--device",
+        "cpu",
+    )
+    assert "tok/s" in gen_proc.stdout
+    for idx in range(2):
+        _assert_valid_midi(gen_dir / f"sample_{idx:03d}.mid")
+
+    # 6) Verify greedy generation CLI with KV cache vs --no-cache from standalone exported weights.
+    cached_mid = tmp_path / "greedy_cached.mid"
+    uncached_mid = tmp_path / "greedy_uncached.mid"
+    for out_path, extra in ((cached_mid, ()), (uncached_mid, ("--no-cache",))):
+        _run_cli(
+            "scripts/generate.py",
+            "--checkpoint",
+            str(exported_ckpt),
+            "--output",
+            str(out_path),
+            "--max-new-tokens",
+            "20",
+            "--no-eos",
+            "--temperature",
+            "0.0",
+            "--device",
+            "cpu",
+            *extra,
+        )
+    assert cached_mid.read_bytes() == uncached_mid.read_bytes()
+
+    # 7) Evaluate generated MIDI batch via CLI (table + JSON report).
+    report_path = tmp_path / "metrics_report.json"
+    eval_proc = _run_cli(
+        "scripts/evaluate_midi.py",
+        str(gen_dir),
+        "--json-out",
+        str(report_path),
+    )
+    assert "SUMMARY" in eval_proc.stdout
+    assert report_path.is_file()
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["summary"]["file_count"] == 2
+    assert len(report["files"]) == 2
+    for entry in report["files"]:
+        for key in (
+            "note_count",
+            "duration_sec",
+            "silence_ratio",
+            "pitch_class_entropy",
+            "silence_loop_flag",
+            "repeated_pattern_flag",
+        ):
+            assert key in entry

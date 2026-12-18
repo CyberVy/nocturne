@@ -250,8 +250,9 @@ class PianoSequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
     right-padded with `PAD_TOKEN_ID` (0) so trailing `EOS` is learned as a target and
     padded positions can be masked via `ignore_index=PAD_TOKEN_ID`.
 
-    Pitch transposition augmentation is strictly restricted to the `"train"` split;
-    on `"validation"` and `"test"` splits it is always disabled (`pitch_shift_range == 0`).
+    Pitch transposition augmentation and random-offset cropping are strictly restricted
+    to the `"train"` split; on `"validation"` and `"test"` splits both are always disabled
+    (`pitch_shift_range == 0`, `random_crop == False`, `bos_sample_prob == 0.0`).
     """
 
     def __init__(
@@ -262,6 +263,8 @@ class PianoSequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         stride: int | None = None,
         pitch_shift_range: int = 0,
         seed: int | None = None,
+        random_crop: bool = False,
+        bos_sample_prob: float = 0.0,
     ) -> None:
         if split not in VALID_SPLITS:
             raise ValueError(f"Invalid split '{split}'; expected one of {VALID_SPLITS}")
@@ -271,13 +274,19 @@ class PianoSequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
             raise ValueError(f"stride must be >= 1, got {stride}")
         if pitch_shift_range < 0:
             raise ValueError(f"pitch_shift_range must be >= 0, got {pitch_shift_range}")
+        if not (0.0 <= bos_sample_prob <= 1.0):
+            raise ValueError(f"bos_sample_prob must be in [0.0, 1.0], got {bos_sample_prob}")
 
         self.token_dir = Path(token_dir)
         self.split = split
         self.context_length = context_length
         self.stride = context_length if stride is None else stride
-        # Never apply pitch transposition augmentation to validation or test splits.
+        # Never apply train-time augmentation or random cropping to validation or test splits.
         self.pitch_shift_range = pitch_shift_range if split == "train" else 0
+        self.random_crop = bool(random_crop) if split == "train" else False
+        self.bos_sample_prob = (
+            float(bos_sample_prob) if (split == "train" and self.random_crop) else 0.0
+        )
 
         self.metadata = load_dataset_metadata(self.token_dir)
         if split not in self.metadata.splits:
@@ -350,6 +359,23 @@ class PianoSequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
 
         seq_start = int(self._offsets[seq_idx])
         seq_end = int(self._offsets[seq_idx + 1])
+
+        if self.random_crop:
+            seq_len = seq_end - seq_start
+            max_start = seq_len - (self.context_length + 1)
+            if max_start <= 0:
+                start = 0
+            else:
+                u = (
+                    float(torch.rand((1,), generator=self._rng).item())
+                    if self.bos_sample_prob > 0.0
+                    else 1.0
+                )
+                if u < self.bos_sample_prob:
+                    start = 0
+                else:
+                    start = int(torch.randint(0, max_start + 1, (1,), generator=self._rng).item())
+
         window_start = seq_start + start
         window_end = min(window_start + self.context_length + 1, seq_end)
 

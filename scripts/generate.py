@@ -90,6 +90,29 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional nucleus (top-p) cumulative probability threshold in (0, 1].",
     )
     parser.add_argument(
+        "--repetition-penalty",
+        type=float,
+        default=1.0,
+        help="CTRL repetition penalty (>= 1.0; 1.0 disables; default: 1.0).",
+    )
+    parser.add_argument(
+        "--repetition-window",
+        type=int,
+        default=64,
+        help="Number of recent tokens inspected by --repetition-penalty (default: 64).",
+    )
+    parser.add_argument(
+        "--max-consecutive-time-shifts",
+        type=int,
+        default=None,
+        help="Optional cap on consecutive TIME_SHIFT tokens (e.g., 4 caps silence at <=4s).",
+    )
+    parser.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="Disable incremental KV cache (full-window forward pass; for debugging/benchmarking).",
+    )
+    parser.add_argument(
         "--num-samples",
         type=int,
         default=1,
@@ -126,6 +149,10 @@ def main(argv: list[str] | None = None) -> int:
         temperature=args.temperature,
         top_k=args.top_k,
         top_p=args.top_p,
+        repetition_penalty=args.repetition_penalty,
+        repetition_window=args.repetition_window,
+        max_consecutive_time_shifts=args.max_consecutive_time_shifts,
+        use_cache=not args.no_cache,
         seed=args.seed,
         allow_eos=not args.no_eos,
         eos_token_id=tokenizer.eos_id,
@@ -133,15 +160,18 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     output_paths = resolve_output_paths(args.output, args.num_samples)
+    prompt_len = len(prompt_tokens) if prompt_tokens is not None else 1
     prompt_desc = (
-        f"prompt={args.prompt_midi} ({len(prompt_tokens)} tokens)"
+        f"prompt={args.prompt_midi} ({prompt_len} tokens)"
         if prompt_tokens is not None
         else "unconditional (BOS)"
     )
     print(
         f"Generating {args.num_samples} sample(s) on {device} | {prompt_desc} | "
         f"max_new_tokens={config.max_new_tokens}, temp={config.temperature}, "
-        f"top_k={config.top_k}, top_p={config.top_p}, seed={config.seed}",
+        f"top_k={config.top_k}, top_p={config.top_p}, "
+        f"rep_penalty={config.repetition_penalty}, max_ts={config.max_consecutive_time_shifts}, "
+        f"use_cache={config.use_cache}, seed={config.seed}",
         flush=True,
     )
 
@@ -152,6 +182,7 @@ def main(argv: list[str] | None = None) -> int:
         config=config,
         num_samples=args.num_samples,
         device=device,
+        tokenizer=tokenizer,
     )
     elapsed = time.perf_counter() - start
 
@@ -159,7 +190,9 @@ def main(argv: list[str] | None = None) -> int:
         saved_path = tokenizer.decode_to_file(tokens, dest)
         print(f"  [{idx + 1}/{len(sequences)}] {len(tokens)} tokens -> {saved_path}", flush=True)
 
-    print(f"Done in {elapsed:.2f}s", flush=True)
+    total_new_tokens = sum(max(0, len(tokens) - prompt_len) for tokens in sequences)
+    tok_per_sec = total_new_tokens / elapsed if elapsed > 0.0 else 0.0
+    print(f"Done in {elapsed:.2f}s ({tok_per_sec:.1f} tok/s)", flush=True)
     return 0
 
 
