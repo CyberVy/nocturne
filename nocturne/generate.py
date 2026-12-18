@@ -1,10 +1,11 @@
-"""Autoregressive MIDI token generation for PianoTransformer.
+"""Autoregressive MIDI token generation for PianoTransformer (v2 Style + CFG).
 
 Strictly decoupled from audio rendering: this module loads a PianoTransformer
 checkpoint, encodes optional MIDI prompts, runs autoregressive sampling
-(incremental KV caching, repetition penalty, consecutive time-shift capping,
-temperature, top-k, top-p, sliding-window context cropping, PAD masking,
-and EOS early stopping), and returns token sequences ready for MIDI decoding.
+(composer/style prefix conditioning, batched Classifier-Free Guidance,
+incremental KV caching with style-preserving sliding-window resets, repetition
+penalty, consecutive time-shift capping, temperature, top-k, top-p, control-token
+masking, and EOS early stopping), and returns token sequences ready for MIDI decoding.
 """
 
 from __future__ import annotations
@@ -20,7 +21,6 @@ import torch.nn.functional as F
 
 from nocturne.model import KVCache, ModelConfig, PianoTransformer
 from nocturne.tokenizer import (
-    BOS_TOKEN_ID,
     EOS_TOKEN_ID,
     PAD_TOKEN_ID,
     PianoTokenizer,
@@ -40,6 +40,8 @@ class GenerationConfig:
     repetition_penalty: float = 1.0
     repetition_window: int = 64
     max_consecutive_time_shifts: int | None = None
+    style: str = "uncond"
+    cfg_scale: float = 1.0
     use_cache: bool = True
     seed: int | None = None
     allow_eos: bool = True
@@ -68,6 +70,8 @@ class GenerationConfig:
                 "max_consecutive_time_shifts must be >= 1 when set, "
                 f"got {self.max_consecutive_time_shifts}"
             )
+        if not math.isfinite(self.cfg_scale) or self.cfg_scale < 1.0:
+            raise ValueError(f"cfg_scale must be finite and >= 1.0, got {self.cfg_scale}")
         if self.eos_token_id < 0:
             raise ValueError(f"eos_token_id must be >= 0, got {self.eos_token_id}")
         if self.pad_token_id < 0:
@@ -145,10 +149,10 @@ def encode_prompt_midi(
     *,
     max_tokens: int | None = None,
 ) -> list[int]:
-    """Encode a seed MIDI file into prompt tokens (with BOS, without EOS)."""
+    """Encode a seed MIDI file into prompt tokens (``[BOS, events...]``, without style or EOS)."""
     if max_tokens is not None and max_tokens < 1:
         raise ValueError(f"max_tokens must be >= 1 when set, got {max_tokens}")
-    tokens = tokenizer.encode_midi_file(midi_path, add_bos=True, add_eos=False)
+    tokens = tokenizer.encode_midi_file(midi_path, add_bos=True, add_eos=False, style=None)
     if max_tokens is not None:
         tokens = tokens[:max_tokens]
     return tokens
@@ -282,18 +286,36 @@ def sample_next_token(
     return torch.multinomial(probs, num_samples=1, generator=generator)
 
 
+def _build_context_window(sequences: torch.Tensor, tail_start: int) -> torch.Tensor:
+    """Return `[style_token] + sequences[:, tail_start:]` preserving the leading style prefix."""
+    if tail_start <= 1:
+        return sequences
+    return torch.cat([sequences[:, :1], sequences[:, tail_start:]], dim=1)
+
+
+def _build_cfg_batch(cond_window: torch.Tensor, style_uncond_id: int) -> torch.Tensor:
+    """Stack conditional and unconditional context windows `[cond; uncond]` along the batch dim."""
+    uncond_window = cond_window.clone()
+    uncond_window[:, 0] = style_uncond_id
+    return torch.cat([cond_window, uncond_window], dim=0)
+
+
 def _prepare_prompt_batch(
     prompt_tokens: Sequence[int] | torch.Tensor | None,
     *,
+    style_token_id: int,
+    tokenizer: PianoTokenizer,
     num_samples: int,
     vocab_size: int,
     device: torch.device,
 ) -> torch.Tensor:
+    """Normalize prompt tokens into the unified v2 prefix layout ``[style_token, ...]``."""
     if num_samples < 1:
         raise ValueError(f"num_samples must be >= 1, got {num_samples}")
 
     if prompt_tokens is None:
-        return torch.full((num_samples, 1), BOS_TOKEN_ID, dtype=torch.long, device=device)
+        base = torch.tensor([style_token_id, tokenizer.bos_id], dtype=torch.long, device=device)
+        return base.unsqueeze(0).expand(num_samples, -1).clone()
 
     tensor = (
         prompt_tokens.to(device=device, dtype=torch.long)
@@ -304,27 +326,50 @@ def _prepare_prompt_batch(
     if tensor.ndim == 1:
         if tensor.numel() == 0:
             raise ValueError("prompt_tokens must contain at least 1 token")
-        sequences = tensor.unsqueeze(0).expand(num_samples, -1).clone()
+        min_id = int(tensor.min().item())
+        max_id = int(tensor.max().item())
+        if min_id < 0 or max_id >= vocab_size:
+            raise ValueError(
+                f"Prompt token IDs must be in [0, {vocab_size}), got [{min_id}, {max_id}]"
+            )
+        if tokenizer.is_style_token(int(tensor[0].item())):
+            tensor = tensor[1:]
+            if tensor.numel() == 0:
+                raise ValueError("prompt_tokens must contain at least 1 token after style prefix")
+        body = tensor.unsqueeze(0).expand(num_samples, -1)
     elif tensor.ndim == 2:
         batch_size, prompt_len = tensor.shape
         if batch_size == 0 or prompt_len == 0:
             raise ValueError("prompt_tokens must have non-empty batch and sequence dimensions")
+        min_id = int(tensor.min().item())
+        max_id = int(tensor.max().item())
+        if min_id < 0 or max_id >= vocab_size:
+            raise ValueError(
+                f"Prompt token IDs must be in [0, {vocab_size}), got [{min_id}, {max_id}]"
+            )
         if batch_size == 1 and num_samples > 1:
-            sequences = tensor.expand(num_samples, -1).clone()
+            body = tensor.expand(num_samples, -1)
         elif num_samples in (1, batch_size):
-            sequences = tensor.clone()
+            body = tensor
         else:
             raise ValueError(
                 f"Cannot combine prompt batch size {batch_size} with num_samples={num_samples}"
             )
+        first_col = body[:, 0]
+        starts_with_style = (first_col >= tokenizer.style_offset) & (
+            first_col < tokenizer.note_on_offset
+        )
+        if bool(starts_with_style.all().item()):
+            body = body[:, 1:]
+            if body.size(1) == 0:
+                raise ValueError("prompt_tokens must contain at least 1 token after style prefix")
+        elif bool(starts_with_style.any().item()):
+            raise ValueError("2D prompt_tokens must either all start with a style token or none")
     else:
         raise ValueError(f"Expected 1D or 2D prompt_tokens, got shape {tuple(tensor.shape)}")
 
-    min_id = int(sequences.min().item())
-    max_id = int(sequences.max().item())
-    if min_id < 0 or max_id >= vocab_size:
-        raise ValueError(f"Prompt token IDs must be in [0, {vocab_size}), got [{min_id}, {max_id}]")
-    return sequences
+    prefix = torch.full((body.size(0), 1), style_token_id, dtype=torch.long, device=device)
+    return torch.cat([prefix, body], dim=1)
 
 
 @torch.inference_mode()
@@ -337,26 +382,40 @@ def generate_tokens(
     device: str | torch.device | None = None,
     tokenizer: PianoTokenizer | None = None,
 ) -> list[list[int]]:
-    """Generate one or more MIDI token sequences autoregressively.
+    """Generate one or more v2 MIDI token sequences autoregressively.
 
-    Uses incremental KV caching when ``config.use_cache=True`` (resetting and
-    re-prefilling a half-window context if generation exceeds ``max_seq_len``),
-    supports CTRL repetition penalty and per-sequence consecutive time-shift
-    capping, always masks ``config.pad_token_id``, and stops early once every
+    Prefixes every sequence with its resolved v2 style token (``[STYLE, BOS]`` for
+    from-scratch generation or ``[STYLE, BOS, events...]`` for prompt continuation),
+    supports batched Classifier-Free Guidance (``cfg_scale > 1.0`` with conditional
+    styles), uses incremental KV caching with style-preserving sliding-window resets
+    past ``max_seq_len``, applies CTRL repetition penalty and consecutive time-shift
+    capping, suppresses PAD/BOS/style control tokens, and stops early once every
     sequence in the batch emits ``config.eos_token_id`` (when ``allow_eos=True``).
     """
     cfg = config or GenerationConfig()
+    active_tokenizer = tokenizer if tokenizer is not None else PianoTokenizer()
     vocab_size = model.config.vocab_size
     if cfg.pad_token_id >= vocab_size:
         raise ValueError(f"pad_token_id ({cfg.pad_token_id}) must be < vocab_size ({vocab_size})")
     if cfg.eos_token_id >= vocab_size:
         raise ValueError(f"eos_token_id ({cfg.eos_token_id}) must be < vocab_size ({vocab_size})")
+    if active_tokenizer.bos_id >= vocab_size:
+        raise ValueError(f"bos_id ({active_tokenizer.bos_id}) must be < vocab_size ({vocab_size})")
+    if active_tokenizer.note_on_offset > vocab_size:
+        raise ValueError(
+            f"Tokenizer style token range [{active_tokenizer.style_offset}, "
+            f"{active_tokenizer.note_on_offset}) exceeds model vocab_size ({vocab_size})"
+        )
 
-    resolved_device = (
-        next(model.parameters()).device if device is None else resolve_device(device)
-    )
+    style_token_id = active_tokenizer.composer_to_style_token(cfg.style)
+    style_uncond_id = active_tokenizer.style_uncond_id
+    use_cfg = cfg.cfg_scale > 1.0 and style_token_id != style_uncond_id
+
+    resolved_device = next(model.parameters()).device if device is None else resolve_device(device)
     sequences = _prepare_prompt_batch(
         prompt_tokens,
+        style_token_id=style_token_id,
+        tokenizer=active_tokenizer,
         num_samples=num_samples,
         vocab_size=vocab_size,
         device=resolved_device,
@@ -366,7 +425,6 @@ def generate_tokens(
     ts_end: int | None = None
     consecutive_ts: torch.Tensor | None = None
     if cfg.max_consecutive_time_shifts is not None:
-        active_tokenizer = tokenizer if tokenizer is not None else PianoTokenizer()
         ts_start = active_tokenizer.time_shift_offset
         ts_end = active_tokenizer.pedal_off_id
         if ts_end > vocab_size:
@@ -376,6 +434,17 @@ def generate_tokens(
             )
         consecutive_ts = _count_trailing_time_shifts(sequences, ts_start, ts_end)
 
+    base_forbidden = tuple(
+        dict.fromkeys(
+            (
+                cfg.pad_token_id,
+                active_tokenizer.bos_id,
+                *range(active_tokenizer.style_offset, active_tokenizer.note_on_offset),
+            )
+        )
+    )
+    forbidden_with_eos = (*base_forbidden, cfg.eos_token_id)
+
     generator: torch.Generator | None = None
     if cfg.seed is not None:
         generator = torch.Generator(device=resolved_device)
@@ -383,44 +452,48 @@ def generate_tokens(
 
     batch_size = sequences.size(0)
     max_seq_len = model.config.max_seq_len
+    window_keep_len = min(max_seq_len, max(2, max_seq_len // 2))
+    tail_start = max(1, sequences.size(1) - (max_seq_len - 1))
     finished = torch.zeros(batch_size, dtype=torch.bool, device=resolved_device)
     end_lengths = torch.full((batch_size,), -1, dtype=torch.long, device=resolved_device)
 
     kv_cache: KVCache | None = None
-    cache_len = 0
 
     was_training = model.training
     model.eval()
     try:
         for step in range(cfg.max_new_tokens):
+            window_len = 1 + (sequences.size(1) - tail_start)
+            if window_len > max_seq_len:
+                tail_start = sequences.size(1) - max(0, window_keep_len - 1)
+                kv_cache = None
+
             if cfg.use_cache:
                 if kv_cache is None:
-                    context = sequences[:, -max_seq_len:]
-                    logits, _, kv_cache = model(context, use_cache=True)
-                    cache_len = context.size(1)
-                elif cache_len >= max_seq_len:
-                    keep_len = max(1, max_seq_len // 2)
-                    context = sequences[:, -keep_len:]
-                    logits, _, kv_cache = model(context, use_cache=True)
-                    cache_len = context.size(1)
+                    context = _build_context_window(sequences, tail_start)
+                    model_input = _build_cfg_batch(context, style_uncond_id) if use_cfg else context
+                    logits, _, kv_cache = model(model_input, use_cache=True)
                 else:
-                    logits, _, kv_cache = model(
-                        sequences[:, -1:],
-                        kv_cache=kv_cache,
-                        use_cache=True,
+                    last_tokens = sequences[:, -1:]
+                    model_input = (
+                        torch.cat([last_tokens, last_tokens], dim=0) if use_cfg else last_tokens
                     )
-                    cache_len += 1
+                    logits, _, kv_cache = model(model_input, kv_cache=kv_cache, use_cache=True)
             else:
-                context = sequences[:, -max_seq_len:]
-                logits, _ = model(context)
+                context = _build_context_window(sequences, tail_start)
+                model_input = _build_cfg_batch(context, style_uncond_id) if use_cfg else context
+                logits, _ = model(model_input)
 
-            next_logits = logits[:, -1, :]
+            last_logits = logits[:, -1, :]
+            if use_cfg:
+                cond_logits, uncond_logits = last_logits.float().chunk(2, dim=0)
+                next_logits = uncond_logits + cfg.cfg_scale * (cond_logits - uncond_logits)
+            else:
+                next_logits = last_logits
 
             if cfg.repetition_penalty > 1.0:
                 recent = sequences[:, -cfg.repetition_window :]
-                next_logits = apply_repetition_penalty(
-                    next_logits, recent, cfg.repetition_penalty
-                )
+                next_logits = apply_repetition_penalty(next_logits, recent, cfg.repetition_penalty)
 
             if consecutive_ts is not None:
                 assert (
@@ -434,9 +507,11 @@ def generate_tokens(
                     blocked_rows.unsqueeze(1), float("-inf")
                 )
 
-            forbidden: list[int] = [cfg.pad_token_id]
-            if not cfg.allow_eos or step < cfg.min_new_tokens:
-                forbidden.append(cfg.eos_token_id)
+            forbidden = (
+                forbidden_with_eos
+                if (not cfg.allow_eos or step < cfg.min_new_tokens)
+                else base_forbidden
+            )
 
             next_tokens = sample_next_token(
                 next_logits,

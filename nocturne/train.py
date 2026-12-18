@@ -8,7 +8,7 @@ import math
 import os
 import time
 from collections.abc import Iterator
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -29,9 +29,12 @@ class TrainConfig:
     token_dir: str
     output_dir: str
     model_preset: str = "base"
-    context_length: int = 1024
+    context_length: int = 2048
     stride: int | None = None
     pitch_shift_range: int = 6
+    time_stretch_range: float = 0.05
+    style_dropout_prob: float = 0.15
+    gradient_checkpointing: bool = False
     random_crop: bool = False
     bos_sample_prob: float = 0.0
     auto_resume: bool = False
@@ -82,8 +85,16 @@ class TrainConfig:
         if self.eval_max_batches is not None and self.eval_max_batches < 1:
             raise ValueError(f"eval_max_batches must be >= 1, got {self.eval_max_batches}")
         if not (0.0 <= self.bos_sample_prob <= 1.0):
+            raise ValueError(f"bos_sample_prob must be in [0.0, 1.0], got {self.bos_sample_prob}")
+        if self.pitch_shift_range < 0:
+            raise ValueError(f"pitch_shift_range must be >= 0, got {self.pitch_shift_range}")
+        if not (0.0 <= self.time_stretch_range < 0.5):
             raise ValueError(
-                f"bos_sample_prob must be in [0.0, 1.0], got {self.bos_sample_prob}"
+                f"time_stretch_range must be in [0.0, 0.5), got {self.time_stretch_range}"
+            )
+        if not (0.0 <= self.style_dropout_prob <= 1.0):
+            raise ValueError(
+                f"style_dropout_prob must be in [0.0, 1.0], got {self.style_dropout_prob}"
             )
 
     def to_dict(self) -> dict[str, Any]:
@@ -396,6 +407,8 @@ def train(
         context_length=train_config.context_length,
         stride=train_config.stride,
         pitch_shift_range=train_config.pitch_shift_range,
+        time_stretch_range=train_config.time_stretch_range,
+        style_dropout_prob=train_config.style_dropout_prob,
         seed=dataset_seed,
         random_crop=train_config.random_crop,
         bos_sample_prob=train_config.bos_sample_prob,
@@ -406,6 +419,8 @@ def train(
         context_length=train_config.context_length,
         stride=train_config.context_length,
         pitch_shift_range=0,
+        time_stretch_range=0.0,
+        style_dropout_prob=0.0,
     )
     if len(train_dataset) == 0:
         raise ValueError(f"Training dataset at {train_config.token_dir} produced 0 chunks")
@@ -420,9 +435,14 @@ def train(
         if ckpt_tok_cfg != tokenizer_config:
             raise ValueError("Checkpoint tokenizer_config does not match dataset tokenizer_config")
         ckpt_model_cfg = ModelConfig.from_dict(checkpoint["model_config"])
-        if model_config is not None and model_config != ckpt_model_cfg:
+        if model_config is not None and replace(
+            model_config, gradient_checkpointing=False
+        ) != replace(ckpt_model_cfg, gradient_checkpointing=False):
             raise ValueError("Explicit model_config does not match checkpoint model_config")
-        resolved_model_config = ckpt_model_cfg
+        resolved_model_config = replace(
+            ckpt_model_cfg,
+            gradient_checkpointing=train_config.gradient_checkpointing,
+        )
     elif model_config is not None:
         resolved_model_config = model_config
     else:
@@ -430,6 +450,7 @@ def train(
             train_config.model_preset,
             vocab_size=vocab_size,
             max_seq_len=train_config.context_length,
+            gradient_checkpointing=train_config.gradient_checkpointing,
         )
 
     if resolved_model_config.vocab_size != vocab_size:
@@ -466,7 +487,8 @@ def train(
     precision_label = str(autocast_dtype).replace("torch.", "") if autocast_dtype else "fp32"
     print(
         f"Training PianoTransformer ({param_count:,} params) on {device} "
-        f"[precision={precision_label}, scaler={scaler.is_enabled()}]",
+        f"[precision={precision_label}, scaler={scaler.is_enabled()}, "
+        f"grad_ckpt={resolved_model_config.gradient_checkpointing}]",
         flush=True,
     )
     crop_label = (
@@ -476,8 +498,12 @@ def train(
     )
     print(
         f"Data: train={len(train_dataset):,} chunks, val={len(val_dataset):,} chunks | "
-        f"ctx={train_config.context_length}{crop_label}, batch={train_config.batch_size}x"
-        f"{train_config.grad_accum_steps} | steps={start_step}->{train_config.max_steps}",
+        f"ctx={train_config.context_length}{crop_label}, "
+        f"pitch_shift=+/-{train_config.pitch_shift_range}, "
+        f"time_stretch=+/-{train_config.time_stretch_range:.2f}, "
+        f"style_drop={train_config.style_dropout_prob:.2f} | "
+        f"batch={train_config.batch_size}x{train_config.grad_accum_steps} | "
+        f"steps={start_step}->{train_config.max_steps}",
         flush=True,
     )
 

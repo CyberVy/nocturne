@@ -1,9 +1,13 @@
-"""Transparent solo-piano MIDI event tokenizer (Performance-RNN / Music Transformer style).
+"""Transparent solo-piano MIDI event tokenizer (v2 Duration + Style layout).
 
-Token layout (default config, vocab_size = 313):
+Token layout (default config, vocab_size = 300):
   - Special tokens (3): PAD=0, BOS=1, EOS=2
+  - Style / Composer control tokens (11): STYLE_UNCOND, COMPOSER_CHOPIN,
+    COMPOSER_LISZT, COMPOSER_DEBUSSY, COMPOSER_RACHMANINOFF, COMPOSER_BEETHOVEN,
+    COMPOSER_BACH, COMPOSER_SCHUBERT, COMPOSER_SCHUMANN, COMPOSER_MOZART,
+    COMPOSER_OTHER
   - NOTE_ON (88): MIDI pitches 21..108 (A0..C8)
-  - NOTE_OFF (88): MIDI pitches 21..108
+  - DURATION (64): strictly increasing non-linear bins covering 20ms..4000ms
   - VELOCITY (32): quantized dynamics bins covering MIDI velocity 1..127
   - TIME_SHIFT (100): 10ms..1000ms in 10ms steps
   - PEDAL (2): PEDAL_OFF, PEDAL_ON for sustain pedal (CC64)
@@ -11,6 +15,10 @@ Token layout (default config, vocab_size = 313):
 
 from __future__ import annotations
 
+import heapq
+import re
+import unicodedata
+from bisect import bisect_left
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -18,7 +26,7 @@ from typing import Any
 
 import mido
 
-TOKENIZER_VERSION = "v1"
+TOKENIZER_VERSION = "v2"
 PIANO_MIN_PITCH = 21
 PIANO_MAX_PITCH = 108
 SUSTAIN_CC = 64
@@ -28,26 +36,156 @@ BOS_TOKEN_ID = 1
 EOS_TOKEN_ID = 2
 NUM_SPECIAL_TOKENS = 3
 
+STYLE_TOKEN_NAMES: tuple[str, ...] = (
+    "STYLE_UNCOND",
+    "COMPOSER_CHOPIN",
+    "COMPOSER_LISZT",
+    "COMPOSER_DEBUSSY",
+    "COMPOSER_RACHMANINOFF",
+    "COMPOSER_BEETHOVEN",
+    "COMPOSER_BACH",
+    "COMPOSER_SCHUBERT",
+    "COMPOSER_SCHUMANN",
+    "COMPOSER_MOZART",
+    "COMPOSER_OTHER",
+)
+STYLE_TOKEN_OFFSET = NUM_SPECIAL_TOKENS
+STYLE_UNCOND_TOKEN_ID = STYLE_TOKEN_OFFSET
+_STYLE_NAME_TO_ID: dict[str, int] = {
+    name: STYLE_TOKEN_OFFSET + idx for idx, name in enumerate(STYLE_TOKEN_NAMES)
+}
+_STYLE_ALIAS_TO_NAME: dict[str, str] = {
+    name.lower(): name for name in STYLE_TOKEN_NAMES
+}
+_STYLE_ALIAS_TO_NAME.update(
+    {
+        "uncond": "STYLE_UNCOND",
+        "unconditional": "STYLE_UNCOND",
+        "other": "COMPOSER_OTHER",
+    }
+)
+_COMPOSER_KEYWORD_TO_STYLE: dict[str, str] = {
+    "chopin": "COMPOSER_CHOPIN",
+    "liszt": "COMPOSER_LISZT",
+    "debussy": "COMPOSER_DEBUSSY",
+    "rachmaninoff": "COMPOSER_RACHMANINOFF",
+    "rachmaninov": "COMPOSER_RACHMANINOFF",
+    "beethoven": "COMPOSER_BEETHOVEN",
+    "bach": "COMPOSER_BACH",
+    "schubert": "COMPOSER_SCHUBERT",
+    "schumann": "COMPOSER_SCHUMANN",
+    "mozart": "COMPOSER_MOZART",
+}
+_WORD_RE = re.compile(r"[a-z]+")
+
 # 120 BPM (500,000 us/beat) with 500 ticks/beat gives exactly 1 tick per millisecond.
 MIDI_TEMPO_US_PER_BEAT = 500_000
 MIDI_TICKS_PER_BEAT = 500
 
 
+def _normalize_ascii_lower(text: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", text)
+    ascii_only = decomposed.encode("ascii", "ignore").decode("ascii")
+    return ascii_only.strip().lower()
+
+
+def composer_to_style_name(composer: str | None) -> str:
+    """Map a MAESTRO canonical_composer string (or style alias) to a canonical style token name.
+
+    Returns ``STYLE_UNCOND`` for ``None`` or blank strings, maps exact style token names
+    and short aliases directly, checks slash-delimited composer/arranger credits in order
+    using whole-word matching, and falls back to ``COMPOSER_OTHER`` for unrecognized names.
+    """
+    if composer is None:
+        return "STYLE_UNCOND"
+    normalized = _normalize_ascii_lower(composer)
+    if not normalized:
+        return "STYLE_UNCOND"
+    if normalized in _STYLE_ALIAS_TO_NAME:
+        return _STYLE_ALIAS_TO_NAME[normalized]
+
+    for segment in normalized.split("/"):
+        for word in _WORD_RE.findall(segment):
+            style_name = _COMPOSER_KEYWORD_TO_STYLE.get(word)
+            if style_name is not None:
+                return style_name
+    return "COMPOSER_OTHER"
+
+
+def composer_to_style_token(composer: str | None) -> int:
+    """Map a MAESTRO canonical_composer string (or style alias) to its style token ID."""
+    return _STYLE_NAME_TO_ID[composer_to_style_name(composer)]
+
+
+def _build_duration_bins_ms(
+    num_bins: int,
+    min_ms: int,
+    max_ms: int,
+    step_ms: int,
+) -> tuple[int, ...]:
+    """Build strictly increasing non-linear duration bins in [min_ms, max_ms].
+
+    Starts with fine ``step_ms`` granularity at short durations and transitions smoothly
+    to logarithmic spacing up to ``max_ms``.
+    """
+    grid = (
+        step_ms
+        if (
+            min_ms % step_ms == 0
+            and max_ms % step_ms == 0
+            and min_ms + (num_bins - 1) * step_ms <= max_ms
+        )
+        else 1
+    )
+    bins = [min_ms]
+    for idx in range(1, num_bins - 1):
+        prev = bins[-1]
+        remaining_steps = num_bins - idx
+        target = prev * ((max_ms / prev) ** (1.0 / remaining_steps))
+        snapped = round(target / grid) * grid
+        lower_bound = prev + grid
+        upper_bound = max_ms - (remaining_steps - 1) * grid
+        bins.append(max(lower_bound, min(upper_bound, snapped)))
+    bins.append(max_ms)
+    return tuple(bins)
+
+
 @dataclass(frozen=True)
 class TokenizerConfig:
-    """Serializable configuration for PianoTokenizer."""
+    """Serializable configuration for v2 Duration-based PianoTokenizer."""
 
     version: str = TOKENIZER_VERSION
     min_pitch: int = PIANO_MIN_PITCH
     max_pitch: int = PIANO_MAX_PITCH
+    num_duration_bins: int = 64
+    min_duration_ms: int = 20
+    max_duration_ms: int = 4000
+    default_duration_ms: int = 250
     num_velocity_bins: int = 32
     time_step_ms: int = 10
     max_time_shift_ms: int = 1000
     sustain_threshold: int = 64
 
     def __post_init__(self) -> None:
+        if self.version != TOKENIZER_VERSION:
+            raise ValueError(
+                f"Unsupported tokenizer version '{self.version}'; expected '{TOKENIZER_VERSION}'"
+            )
         if not (0 <= self.min_pitch <= self.max_pitch <= 127):
             raise ValueError(f"Invalid pitch range: {self.min_pitch}..{self.max_pitch}")
+        if self.num_duration_bins < 2:
+            raise ValueError(f"num_duration_bins must be >= 2, got {self.num_duration_bins}")
+        if self.min_duration_ms < 1:
+            raise ValueError(f"min_duration_ms must be >= 1, got {self.min_duration_ms}")
+        if self.max_duration_ms < self.min_duration_ms + self.num_duration_bins - 1:
+            raise ValueError(
+                "max_duration_ms must be >= min_duration_ms + num_duration_bins - 1"
+            )
+        if not (self.min_duration_ms <= self.default_duration_ms <= self.max_duration_ms):
+            raise ValueError(
+                f"default_duration_ms ({self.default_duration_ms}) must be in "
+                f"[{self.min_duration_ms}, {self.max_duration_ms}]"
+            )
         if self.num_velocity_bins < 1 or self.num_velocity_bins > 127:
             raise ValueError(f"num_velocity_bins must be in 1..127, got {self.num_velocity_bins}")
         if self.time_step_ms < 1:
@@ -58,6 +196,10 @@ class TokenizerConfig:
             raise ValueError("max_time_shift_ms must be a multiple of time_step_ms")
         if not (1 <= self.sustain_threshold <= 127):
             raise ValueError(f"sustain_threshold must be in 1..127, got {self.sustain_threshold}")
+
+    @property
+    def num_styles(self) -> int:
+        return len(STYLE_TOKEN_NAMES)
 
     @property
     def num_pitches(self) -> int:
@@ -81,7 +223,7 @@ class TokenizerConfig:
 
 
 class PianoTokenizer:
-    """Deterministic, inspectable MIDI event tokenizer for 88-key solo piano."""
+    """Deterministic, inspectable v2 Duration-based MIDI tokenizer for 88-key solo piano."""
 
     def __init__(self, config: TokenizerConfig | None = None) -> None:
         self.config = config or TokenizerConfig()
@@ -90,23 +232,36 @@ class PianoTokenizer:
         self.bos_id = BOS_TOKEN_ID
         self.eos_id = EOS_TOKEN_ID
 
-        self.note_on_offset = NUM_SPECIAL_TOKENS
-        self.note_off_offset = self.note_on_offset + self.config.num_pitches
-        self.velocity_offset = self.note_off_offset + self.config.num_pitches
+        self.style_offset = STYLE_TOKEN_OFFSET
+        self.style_uncond_id = STYLE_UNCOND_TOKEN_ID
+        self.note_on_offset = self.style_offset + self.config.num_styles
+        self.duration_offset = self.note_on_offset + self.config.num_pitches
+        self.velocity_offset = self.duration_offset + self.config.num_duration_bins
         self.time_shift_offset = self.velocity_offset + self.config.num_velocity_bins
         self.pedal_off_id = self.time_shift_offset + self.config.num_time_shifts
         self.pedal_on_id = self.pedal_off_id + 1
         self.vocab_size = self.pedal_on_id + 1
 
+        self._duration_bins_ms = _build_duration_bins_ms(
+            num_bins=self.config.num_duration_bins,
+            min_ms=self.config.min_duration_ms,
+            max_ms=self.config.max_duration_ms,
+            step_ms=self.config.time_step_ms,
+        )
         self._id_to_name = self._build_token_names()
         self._name_to_id = {name: idx for idx, name in enumerate(self._id_to_name)}
 
+    @property
+    def duration_bins_ms(self) -> tuple[int, ...]:
+        """Strictly increasing duration bin centers in milliseconds."""
+        return self._duration_bins_ms
+
     def _build_token_names(self) -> list[str]:
-        names = ["PAD", "BOS", "EOS"]
+        names = ["PAD", "BOS", "EOS", *STYLE_TOKEN_NAMES]
         for pitch in range(self.config.min_pitch, self.config.max_pitch + 1):
             names.append(f"NOTE_ON_{pitch}")
-        for pitch in range(self.config.min_pitch, self.config.max_pitch + 1):
-            names.append(f"NOTE_OFF_{pitch}")
+        for duration_ms in self._duration_bins_ms:
+            names.append(f"DURATION_{duration_ms}ms")
         for vel_bin in range(self.config.num_velocity_bins):
             names.append(f"VELOCITY_{vel_bin}")
         for step in range(1, self.config.num_time_shifts + 1):
@@ -125,6 +280,60 @@ class PianoTokenizer:
         if name not in self._name_to_id:
             raise KeyError(f"Unknown token name: {name}")
         return self._name_to_id[name]
+
+    def composer_to_style_name(self, composer: str | None) -> str:
+        """Map a composer name or style alias to its canonical style token name."""
+        return composer_to_style_name(composer)
+
+    def composer_to_style_token(self, composer: str | None) -> int:
+        """Map a composer name or style alias to its style token ID."""
+        return self._name_to_id[composer_to_style_name(composer)]
+
+    def is_style_token(self, token_id: int) -> bool:
+        """Return True if ``token_id`` is a style/composer control token."""
+        return self.style_offset <= token_id < self.note_on_offset
+
+    def is_note_on_token(self, token_id: int) -> bool:
+        """Return True if ``token_id`` is a NOTE_ON token."""
+        return self.note_on_offset <= token_id < self.duration_offset
+
+    def is_duration_token(self, token_id: int) -> bool:
+        """Return True if ``token_id`` is a DURATION token."""
+        return self.duration_offset <= token_id < self.velocity_offset
+
+    def is_velocity_token(self, token_id: int) -> bool:
+        """Return True if ``token_id`` is a VELOCITY token."""
+        return self.velocity_offset <= token_id < self.time_shift_offset
+
+    def is_time_shift_token(self, token_id: int) -> bool:
+        """Return True if ``token_id`` is a TIME_SHIFT token."""
+        return self.time_shift_offset <= token_id < self.pedal_off_id
+
+    def is_pedal_token(self, token_id: int) -> bool:
+        """Return True if ``token_id`` is a sustain pedal token."""
+        return token_id in (self.pedal_off_id, self.pedal_on_id)
+
+    def duration_ms_to_bin(self, duration_ms: float) -> int:
+        """Quantize a note duration in milliseconds to the nearest non-linear duration bin."""
+        bins = self._duration_bins_ms
+        if duration_ms <= bins[0]:
+            return 0
+        if duration_ms >= bins[-1]:
+            return len(bins) - 1
+        idx = bisect_left(bins, duration_ms)
+        if bins[idx] == duration_ms:
+            return idx
+        lower = bins[idx - 1]
+        upper = bins[idx]
+        return idx - 1 if (duration_ms - lower) <= (upper - duration_ms) else idx
+
+    def bin_to_duration_ms(self, duration_bin: int) -> int:
+        """Map a duration bin index back to its representative duration in milliseconds."""
+        if not (0 <= duration_bin < self.config.num_duration_bins):
+            raise ValueError(
+                f"Duration bin {duration_bin} out of range [0, {self.config.num_duration_bins})"
+            )
+        return self._duration_bins_ms[duration_bin]
 
     def velocity_to_bin(self, velocity: int) -> int:
         """Quantize a MIDI note-on velocity (1..127) to a bin index."""
@@ -155,11 +364,23 @@ class PianoTokenizer:
         midi: mido.MidiFile,
         add_bos: bool = True,
         add_eos: bool = True,
+        style: str | None = None,
     ) -> list[int]:
-        """Convert an in-memory mido.MidiFile into a deterministic token ID sequence."""
-        # Collect events with quantized integer time steps so simultaneous events
-        # follow a canonical order: note_off (0) -> pedal (1) -> note_on (2).
-        raw_events: list[tuple[int, int, int, int, int]] = []
+        """Convert an in-memory mido.MidiFile into a deterministic v2 token ID sequence.
+
+        Notes are paired from MIDI note-on/note-off intervals into canonical
+        ``(optional TIME_SHIFT, optional VELOCITY, NOTE_ON, DURATION)`` events.
+        When ``style`` is provided, its style token is emitted immediately after BOS
+        (or at index 0 when ``add_bos=False``); when ``style`` is ``None``, no style
+        token is emitted so datasets can inject or drop style prefixes dynamically.
+        """
+        # Timeline events:
+        #   pedal: (step, 0, event_seq, pedal_state, 0)
+        #   note:  (step, 1, pitch, event_seq, velocity, duration_bin)
+        pedal_events: list[tuple[int, int, int]] = []
+        note_events: list[tuple[int, int, int, int, int]] = []
+        active_notes: dict[int, tuple[float, int, int, int]] = {}
+
         abs_time_sec = 0.0
         event_seq = 0
         min_pitch = self.config.min_pitch
@@ -171,34 +392,82 @@ class PianoTokenizer:
             if msg.is_meta:
                 continue
 
-            step = round(abs_time_sec * 1000.0 / step_ms)
+            abs_time_ms = abs_time_sec * 1000.0
+            step = round(abs_time_ms / step_ms)
+
             if msg.type == "note_on":
                 if not (min_pitch <= msg.note <= max_pitch):
                     continue
-                if msg.velocity == 0:
-                    raw_events.append((step, 0, msg.note, event_seq, 0))
+                pitch = int(msg.note)
+                velocity = int(msg.velocity)
+                if velocity == 0:
+                    active = active_notes.pop(pitch, None)
+                    if active is not None:
+                        onset_ms, onset_step, onset_vel, onset_seq = active
+                        dur_bin = self.duration_ms_to_bin(abs_time_ms - onset_ms)
+                        note_events.append((onset_step, pitch, onset_seq, onset_vel, dur_bin))
                 else:
-                    raw_events.append((step, 2, msg.note, event_seq, msg.velocity))
+                    existing = active_notes.get(pitch)
+                    if existing is not None:
+                        onset_ms, onset_step, onset_vel, onset_seq = existing
+                        if abs_time_ms > onset_ms:
+                            dur_bin = self.duration_ms_to_bin(abs_time_ms - onset_ms)
+                            note_events.append((onset_step, pitch, onset_seq, onset_vel, dur_bin))
+                            active_notes[pitch] = (abs_time_ms, step, velocity, event_seq)
+                        else:
+                            # Exact simultaneous duplicate note_on on the same pitch.
+                            active_notes[pitch] = (
+                                onset_ms,
+                                onset_step,
+                                max(onset_vel, velocity),
+                                onset_seq,
+                            )
+                    else:
+                        active_notes[pitch] = (abs_time_ms, step, velocity, event_seq)
                 event_seq += 1
             elif msg.type == "note_off":
                 if not (min_pitch <= msg.note <= max_pitch):
                     continue
-                raw_events.append((step, 0, msg.note, event_seq, 0))
+                pitch = int(msg.note)
+                active = active_notes.pop(pitch, None)
+                if active is not None:
+                    onset_ms, onset_step, onset_vel, onset_seq = active
+                    dur_bin = self.duration_ms_to_bin(abs_time_ms - onset_ms)
+                    note_events.append((onset_step, pitch, onset_seq, onset_vel, dur_bin))
                 event_seq += 1
             elif msg.type == "control_change" and msg.control == SUSTAIN_CC:
                 pedal_state = 1 if msg.value >= self.config.sustain_threshold else 0
-                raw_events.append((step, 1, pedal_state, event_seq, pedal_state))
+                pedal_events.append((step, event_seq, pedal_state))
                 event_seq += 1
 
-        raw_events.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+        # Close any unclosed notes at EOF cleanly.
+        eof_ms = abs_time_sec * 1000.0
+        for pitch, (onset_ms, onset_step, onset_vel, onset_seq) in active_notes.items():
+            raw_duration = eof_ms - onset_ms
+            effective_duration = (
+                raw_duration if raw_duration > 0.0 else float(self.config.default_duration_ms)
+            )
+            dur_bin = self.duration_ms_to_bin(effective_duration)
+            note_events.append((onset_step, pitch, onset_seq, onset_vel, dur_bin))
+
+        # Canonical order at identical onset step: pedal (0) -> note (1, sorted by pitch).
+        timeline: list[tuple[int, int, int, int, int, int]] = []
+        for step, seq, pedal_state in pedal_events:
+            timeline.append((step, 0, seq, seq, pedal_state, 0))
+        for step, pitch, seq, velocity, dur_bin in note_events:
+            timeline.append((step, 1, pitch, seq, velocity, dur_bin))
+        timeline.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
 
         tokens: list[int] = [self.bos_id] if add_bos else []
+        if style is not None:
+            tokens.append(self.composer_to_style_token(style))
+
         current_step = 0
         current_velocity_bin: int | None = None
         sustain_pedal_on = False
 
-        for step, event_kind, key_or_state, _, value in raw_events:
-            if event_kind == 1:
+        for step, event_kind, pitch_or_seq, _, value, dur_bin in timeline:
+            if event_kind == 0:
                 new_pedal_on = bool(value)
                 if new_pedal_on == sustain_pedal_on:
                     continue
@@ -213,15 +482,14 @@ class PianoTokenizer:
                 self._append_time_shift(tokens, step - current_step)
                 current_step = step
 
-            pitch_index = key_or_state - min_pitch
-            if event_kind == 0:
-                tokens.append(self.note_off_offset + pitch_index)
-            else:
-                vel_bin = self.velocity_to_bin(value)
-                if vel_bin != current_velocity_bin:
-                    tokens.append(self.velocity_offset + vel_bin)
-                    current_velocity_bin = vel_bin
-                tokens.append(self.note_on_offset + pitch_index)
+            vel_bin = self.velocity_to_bin(value)
+            if vel_bin != current_velocity_bin:
+                tokens.append(self.velocity_offset + vel_bin)
+                current_velocity_bin = vel_bin
+
+            pitch_index = pitch_or_seq - min_pitch
+            tokens.append(self.note_on_offset + pitch_index)
+            tokens.append(self.duration_offset + dur_bin)
 
         if add_eos:
             tokens.append(self.eos_id)
@@ -232,13 +500,20 @@ class PianoTokenizer:
         midi_path: str | Path,
         add_bos: bool = True,
         add_eos: bool = True,
+        style: str | None = None,
     ) -> list[int]:
-        """Load a MIDI file from disk and encode it to token IDs."""
+        """Load a MIDI file from disk and encode it to v2 token IDs."""
         midi = mido.MidiFile(str(midi_path))
-        return self.encode_midi(midi, add_bos=add_bos, add_eos=add_eos)
+        return self.encode_midi(midi, add_bos=add_bos, add_eos=add_eos, style=style)
 
     def decode_to_midi(self, token_ids: Sequence[int]) -> mido.MidiFile:
-        """Decode a token ID sequence into a playable Acoustic Grand Piano MidiFile."""
+        """Decode a v2 token ID sequence into a playable Acoustic Grand Piano MidiFile.
+
+        Schedules exact ``note_off`` ticks from ``DURATION`` tokens, prevents overlapping
+        same-pitch stuck notes, gracefully handles malformed/unpaired ``NOTE_ON`` (using
+        ``default_duration_ms``) or stray ``DURATION`` tokens, ignores PAD/BOS/style tokens,
+        and stops on EOS.
+        """
         midi = mido.MidiFile(ticks_per_beat=MIDI_TICKS_PER_BEAT)
         track = mido.MidiTrack()
         midi.tracks.append(track)
@@ -247,82 +522,114 @@ class PianoTokenizer:
         track.append(mido.Message("program_change", program=0, time=0))
 
         step_ticks = self.config.time_step_ms  # 1 tick == 1 ms at 120 BPM, 500 ticks/beat
-        pending_ticks = 0
+        default_duration_ticks = self.config.default_duration_ms
+        current_tick = 0
+        last_emitted_tick = 0
         current_velocity = self.bin_to_velocity(self.config.num_velocity_bins // 2)
-        active_notes: set[int] = set()
         sustain_pedal_on = False
+
+        # Active notes map pitch -> generation note_id; off_heap stores (end_tick, pitch, note_id).
+        active_note_id: dict[int, int] = {}
+        off_heap: list[tuple[int, int, int]] = []
+        next_note_id = 0
+        pending_note: tuple[int, int, int] | None = None  # (onset_tick, pitch, velocity)
+
+        def emit(msg: mido.Message, event_tick: int) -> None:
+            nonlocal last_emitted_tick
+            delta = event_tick - last_emitted_tick
+            track.append(msg.copy(time=delta))
+            last_emitted_tick = event_tick
+
+        def flush_due_note_offs(up_to_tick: int) -> None:
+            while off_heap and off_heap[0][0] <= up_to_tick:
+                end_tick, pitch, note_id = heapq.heappop(off_heap)
+                if active_note_id.get(pitch) != note_id:
+                    continue
+                emit(mido.Message("note_off", note=pitch, velocity=0, time=0), end_tick)
+                del active_note_id[pitch]
+
+        def flush_pending_note(duration_ticks: int) -> None:
+            nonlocal pending_note, next_note_id
+            if pending_note is None:
+                return
+            onset_tick, pitch, velocity = pending_note
+            pending_note = None
+
+            flush_due_note_offs(onset_tick)
+            if pitch in active_note_id:
+                emit(mido.Message("note_off", note=pitch, velocity=0, time=0), onset_tick)
+                del active_note_id[pitch]
+
+            emit(mido.Message("note_on", note=pitch, velocity=velocity, time=0), onset_tick)
+            note_id = next_note_id
+            next_note_id += 1
+            end_tick = onset_tick + duration_ticks
+            active_note_id[pitch] = note_id
+            heapq.heappush(off_heap, (end_tick, pitch, note_id))
 
         for raw_token in token_ids:
             token_id = int(raw_token)
             if not (0 <= token_id < self.vocab_size):
                 raise ValueError(f"Token ID {token_id} out of range [0, {self.vocab_size})")
 
-            if token_id in (self.pad_id, self.bos_id):
+            if self.is_duration_token(token_id):
+                if pending_note is not None:
+                    duration_ticks = self.bin_to_duration_ms(token_id - self.duration_offset)
+                    flush_pending_note(duration_ticks)
+                continue
+
+            # Any non-DURATION token finalizes an unpaired NOTE_ON with default duration.
+            if pending_note is not None:
+                flush_pending_note(default_duration_ticks)
+
+            if token_id in (self.pad_id, self.bos_id) or self.is_style_token(token_id):
                 continue
             if token_id == self.eos_id:
                 break
 
-            if self.note_on_offset <= token_id < self.note_off_offset:
+            if self.is_note_on_token(token_id):
                 pitch = self.config.min_pitch + (token_id - self.note_on_offset)
-                if pitch in active_notes:
-                    track.append(mido.Message("note_off", note=pitch, velocity=0, time=pending_ticks))
-                    pending_ticks = 0
-                track.append(
-                    mido.Message(
-                        "note_on",
-                        note=pitch,
-                        velocity=current_velocity,
-                        time=pending_ticks,
-                    )
-                )
-                pending_ticks = 0
-                active_notes.add(pitch)
-            elif self.note_off_offset <= token_id < self.velocity_offset:
-                pitch = self.config.min_pitch + (token_id - self.note_off_offset)
-                if pitch in active_notes:
-                    track.append(mido.Message("note_off", note=pitch, velocity=0, time=pending_ticks))
-                    pending_ticks = 0
-                    active_notes.remove(pitch)
-            elif self.velocity_offset <= token_id < self.time_shift_offset:
+                pending_note = (current_tick, pitch, current_velocity)
+            elif self.is_velocity_token(token_id):
                 vel_bin = token_id - self.velocity_offset
                 current_velocity = self.bin_to_velocity(vel_bin)
-            elif self.time_shift_offset <= token_id < self.pedal_off_id:
+            elif self.is_time_shift_token(token_id):
                 shift_steps = (token_id - self.time_shift_offset) + 1
-                pending_ticks += shift_steps * step_ticks
+                current_tick += shift_steps * step_ticks
             elif token_id == self.pedal_off_id and sustain_pedal_on:
-                track.append(
-                    mido.Message(
-                        "control_change",
-                        control=SUSTAIN_CC,
-                        value=0,
-                        time=pending_ticks,
-                    )
+                flush_due_note_offs(current_tick)
+                emit(
+                    mido.Message("control_change", control=SUSTAIN_CC, value=0, time=0),
+                    current_tick,
                 )
-                pending_ticks = 0
                 sustain_pedal_on = False
             elif token_id == self.pedal_on_id and not sustain_pedal_on:
-                track.append(
-                    mido.Message(
-                        "control_change",
-                        control=SUSTAIN_CC,
-                        value=127,
-                        time=pending_ticks,
-                    )
+                flush_due_note_offs(current_tick)
+                emit(
+                    mido.Message("control_change", control=SUSTAIN_CC, value=127, time=0),
+                    current_tick,
                 )
-                pending_ticks = 0
                 sustain_pedal_on = True
 
-        # Cleanly close any dangling notes and sustain pedal at sequence end.
-        for pitch in sorted(active_notes):
-            track.append(mido.Message("note_off", note=pitch, velocity=0, time=pending_ticks))
-            pending_ticks = 0
-        if sustain_pedal_on:
-            track.append(
-                mido.Message("control_change", control=SUSTAIN_CC, value=0, time=pending_ticks)
-            )
-            pending_ticks = 0
+        # Flush any trailing unpaired NOTE_ON, then let all active notes finish cleanly.
+        if pending_note is not None:
+            flush_pending_note(default_duration_ticks)
 
-        track.append(mido.MetaMessage("end_of_track", time=pending_ticks))
+        while off_heap:
+            end_tick, pitch, note_id = heapq.heappop(off_heap)
+            if active_note_id.get(pitch) != note_id:
+                continue
+            emit(mido.Message("note_off", note=pitch, velocity=0, time=0), end_tick)
+            del active_note_id[pitch]
+
+        final_tick = max(last_emitted_tick, current_tick)
+        if sustain_pedal_on:
+            emit(
+                mido.Message("control_change", control=SUSTAIN_CC, value=0, time=0),
+                final_tick,
+            )
+
+        track.append(mido.MetaMessage("end_of_track", time=final_tick - last_emitted_tick))
         return midi
 
     def decode_to_file(self, token_ids: Sequence[int], output_path: str | Path) -> Path:

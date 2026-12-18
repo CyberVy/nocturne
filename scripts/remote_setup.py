@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_SOUNDFONT_DIRS = (
+    Path("data/soundfonts"),
     Path("/usr/share/sounds/sf2"),
     Path("/usr/share/soundfonts"),
     Path("/opt/homebrew/share/soundfonts"),
@@ -170,6 +171,7 @@ def probe_remote(remote_dir: str, timeout: int = 120) -> dict[str, Any]:
 def install_remote_deps(
     remote_dir: str,
     install_fluidsynth: bool = False,
+    install_soundfont: bool = False,
     timeout: int = 300,
 ) -> None:
     """Install lightweight missing runtime dependencies on the remote GPU instance."""
@@ -185,6 +187,10 @@ def install_remote_deps(
         commands.append(
             "apt-get update -qq && DEBIAN_FRONTEND=noninteractive "
             "apt-get install -y -qq fluidsynth fluid-soundfont-gm"
+        )
+    if install_soundfont:
+        commands.append(
+            f"cd {shlex.quote(remote_dir)} && PYTHONPATH=. python3 scripts/render.py --download-soundfont"
         )
 
     full_cmd = " && ".join(commands)
@@ -261,6 +267,14 @@ def main(argv: list[str] | None = None) -> int:
         help="With --install-remote, also install fluidsynth and fluid-soundfont-gm via apt.",
     )
     parser.add_argument(
+        "--install-soundfont",
+        action="store_true",
+        help=(
+            "Idempotently download the Salamander Grand Piano SF2 into data/soundfonts/ "
+            "(on remote when paired with --install-remote, or locally otherwise)."
+        ),
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         help="Emit machine-readable JSON output.",
@@ -274,7 +288,13 @@ def main(argv: list[str] | None = None) -> int:
         install_remote_deps(
             remote_dir=args.remote_dir,
             install_fluidsynth=args.install_fluidsynth,
+            install_soundfont=args.install_soundfont,
+            timeout=900 if args.install_soundfont else 300,
         )
+    elif args.install_soundfont:
+        from nocturne.render import download_concert_grand_soundfont
+
+        download_concert_grand_soundfont()
 
     results: dict[str, Any] = {}
     if run_local:

@@ -24,14 +24,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=Path("checkpoints/phase1_baseline"),
+        default=Path("checkpoints/phase2_v2"),
         help="Directory for latest.pt, best.pt, best_inference.pt, and metrics.jsonl.",
     )
     parser.add_argument(
         "--preset",
         choices=sorted(MODEL_PRESETS),
         default="base",
-        help="Named model size preset (default: base, ~19.6M params).",
+        help="Named model size preset (default: base ~19.4M; medium ~29.1M; large ~38.7M).",
     )
     parser.add_argument("--d-model", type=int, default=None, help="Override preset d_model.")
     parser.add_argument("--n-heads", type=int, default=None, help="Override preset n_heads.")
@@ -55,6 +55,23 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=6,
         help="Train-only random pitch transposition range in semitones (default: 6).",
+    )
+    parser.add_argument(
+        "--time-stretch-range",
+        type=float,
+        default=0.05,
+        help="Train-only uniform time-stretch range r scaling durations/shifts in [1-r, 1+r] (default: 0.05).",
+    )
+    parser.add_argument(
+        "--style-dropout-prob",
+        type=float,
+        default=0.15,
+        help="Train-only probability of dropping style prefix to STYLE_UNCOND for CFG (default: 0.15).",
+    )
+    parser.add_argument(
+        "--gradient-checkpointing",
+        action="store_true",
+        help="Enable activation checkpointing per Transformer block to cut training VRAM.",
     )
     parser.add_argument(
         "--random-crop",
@@ -133,6 +150,9 @@ def main(argv: list[str] | None = None) -> int:
         context_length=context_length,
         stride=args.stride,
         pitch_shift_range=args.pitch_shift_range,
+        time_stretch_range=args.time_stretch_range,
+        style_dropout_prob=args.style_dropout_prob,
+        gradient_checkpointing=args.gradient_checkpointing,
         random_crop=args.random_crop,
         bos_sample_prob=args.bos_sample_prob,
         auto_resume=args.auto_resume,
@@ -177,6 +197,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.preset,
                 vocab_size=metadata.vocab_size,
                 max_seq_len=context_length,
+                gradient_checkpointing=args.gradient_checkpointing,
                 **overrides,
             )
 

@@ -9,8 +9,18 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import tarfile
+import tempfile
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
+
+SALAMANDER_SF2_URL = (
+    "https://freepats.zenvoid.org/Piano/SalamanderGrandPiano/"
+    "SalamanderGrandPiano-SF2-V3+20200602.tar.xz"
+)
+SALAMANDER_SF2_FILENAME = "SalamanderGrandPiano-V3+20200602.sf2"
+DEFAULT_LOCAL_SOUNDFONT_DIR = Path("data/soundfonts")
 
 DEFAULT_SOUNDFONT_CANDIDATES: tuple[Path, ...] = (
     Path("/usr/share/sounds/sf2/FluidR3_GM.sf2"),
@@ -39,17 +49,111 @@ class RenderConfig:
             raise ValueError("fluidsynth_bin must be a non-empty executable name or path")
 
 
-def find_default_soundfont() -> Path | None:
-    """Locate a SoundFont (.sf2) via NOCTURNE_SOUNDFONT or standard system paths."""
+def _candidate_local_soundfont_dirs(soundfont_dir: str | Path | None = None) -> tuple[Path, ...]:
+    if soundfont_dir is not None:
+        return (Path(soundfont_dir),)
+    cwd_dir = DEFAULT_LOCAL_SOUNDFONT_DIR
+    repo_dir = Path(__file__).resolve().parents[1] / DEFAULT_LOCAL_SOUNDFONT_DIR
+    if cwd_dir.resolve() == repo_dir.resolve():
+        return (cwd_dir,)
+    return (cwd_dir, repo_dir)
+
+
+def find_default_soundfont(soundfont_dir: str | Path | None = None) -> Path | None:
+    """Locate a SoundFont (.sf2) with priority:
+    1. NOCTURNE_SOUNDFONT environment variable
+    2. Local cached concert grand SF2 under data/soundfonts/ (Salamander first)
+    3. System General MIDI SoundFonts (e.g. FluidR3_GM.sf2)
+    """
     env_path = os.environ.get("NOCTURNE_SOUNDFONT")
     if env_path:
         candidate = Path(env_path)
         if candidate.is_file():
             return candidate
+
+    for local_dir in _candidate_local_soundfont_dirs(soundfont_dir):
+        if not local_dir.is_dir():
+            continue
+        preferred = local_dir / SALAMANDER_SF2_FILENAME
+        if preferred.is_file() and preferred.stat().st_size > 0:
+            return preferred
+        for candidate in sorted(local_dir.glob("*.sf2")):
+            if candidate.is_file() and candidate.stat().st_size > 0:
+                return candidate
+
     for candidate in DEFAULT_SOUNDFONT_CANDIDATES:
         if candidate.is_file():
             return candidate
     return None
+
+
+def _is_tar_archive(url: str) -> bool:
+    lower = url.lower()
+    return any(
+        lower.endswith(suffix) for suffix in (".tar.xz", ".tar.bz2", ".tar.gz", ".tgz", ".tar")
+    )
+
+
+def download_concert_grand_soundfont(
+    dest_dir: str | Path = DEFAULT_LOCAL_SOUNDFONT_DIR,
+    *,
+    url: str = SALAMANDER_SF2_URL,
+    filename: str = SALAMANDER_SF2_FILENAME,
+    force: bool = False,
+) -> Path:
+    """Idempotently download and extract an open-license solo piano SF2 into dest_dir."""
+    target_dir = Path(dest_dir)
+    target_path = target_dir / filename
+    if not force and target_path.is_file() and target_path.stat().st_size > 0:
+        return target_path
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+    archive_fd, archive_tmp_str = tempfile.mkstemp(prefix=".download_", dir=target_dir)
+    os.close(archive_fd)
+    archive_tmp = Path(archive_tmp_str)
+    extracted_tmp: Path | None = None
+
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "nocturne/0.1"})
+        with urllib.request.urlopen(req, timeout=300) as response, archive_tmp.open("wb") as out_f:
+            shutil.copyfileobj(response, out_f, length=1024 * 1024)
+
+        if _is_tar_archive(url):
+            extracted_fd, extracted_tmp_str = tempfile.mkstemp(
+                prefix=".extract_", suffix=".sf2", dir=target_dir
+            )
+            os.close(extracted_fd)
+            extracted_tmp = Path(extracted_tmp_str)
+
+            with tarfile.open(archive_tmp, mode="r:*") as tar:
+                sf2_members = [
+                    m for m in tar.getmembers() if m.isfile() and m.name.lower().endswith(".sf2")
+                ]
+                if not sf2_members:
+                    raise RuntimeError(f"No .sf2 file found inside SoundFont archive from {url}")
+                member = sf2_members[0]
+                src_stream = tar.extractfile(member)
+                if src_stream is None:
+                    raise RuntimeError(f"Failed to read {member.name} from SoundFont archive")
+                with src_stream, extracted_tmp.open("wb") as dst_f:
+                    shutil.copyfileobj(src_stream, dst_f, length=1024 * 1024)
+
+            if extracted_tmp.stat().st_size == 0:
+                raise RuntimeError(f"Extracted SoundFont from {url} is empty")
+            os.replace(extracted_tmp, target_path)
+            extracted_tmp = None
+        else:
+            if archive_tmp.stat().st_size == 0:
+                raise RuntimeError(f"Downloaded SoundFont from {url} is empty")
+            os.replace(archive_tmp, target_path)
+            archive_tmp = Path()
+    finally:
+        if extracted_tmp is not None and extracted_tmp.exists():
+            extracted_tmp.unlink()
+        if str(archive_tmp) and archive_tmp.exists():
+            archive_tmp.unlink()
+
+    return target_path
 
 
 def build_fluidsynth_command(

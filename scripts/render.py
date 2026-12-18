@@ -6,7 +6,9 @@ import argparse
 from pathlib import Path
 
 from nocturne.render import (
+    DEFAULT_LOCAL_SOUNDFONT_DIR,
     RenderConfig,
+    download_concert_grand_soundfont,
     find_default_soundfont,
     render_directory,
     render_midi_to_wav,
@@ -20,6 +22,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "input_path",
         type=Path,
+        nargs="?",
+        default=None,
         help="Path to a .mid/.midi file or a directory containing MIDI files.",
     )
     parser.add_argument(
@@ -34,7 +38,21 @@ def build_parser() -> argparse.ArgumentParser:
         "-sf",
         type=Path,
         default=None,
-        help="Path to a .sf2 SoundFont (defaults to NOCTURNE_SOUNDFONT or system FluidR3_GM.sf2).",
+        help=(
+            "Path to a .sf2 SoundFont "
+            "(priority: --soundfont > NOCTURNE_SOUNDFONT > data/soundfonts/*.sf2 > system GM)."
+        ),
+    )
+    parser.add_argument(
+        "--download-soundfont",
+        action="store_true",
+        help="Idempotently download the open-license Salamander Grand Piano SF2 into data/soundfonts/.",
+    )
+    parser.add_argument(
+        "--soundfont-dir",
+        type=Path,
+        default=DEFAULT_LOCAL_SOUNDFONT_DIR,
+        help="Directory for cached concert grand SoundFonts (default: data/soundfonts).",
     )
     parser.add_argument(
         "--sample-rate",
@@ -57,12 +75,28 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
 
-    soundfont = args.soundfont or find_default_soundfont()
+    downloaded_sf2: Path | None = None
+    if args.download_soundfont:
+        downloaded_sf2 = download_concert_grand_soundfont(dest_dir=args.soundfont_dir)
+        print(f"SoundFont ready: {downloaded_sf2}")
+        if args.input_path is None:
+            return 0
+
+    if args.input_path is None:
+        parser.error("input_path is required unless --download-soundfont is specified")
+
+    soundfont = (
+        args.soundfont
+        or downloaded_sf2
+        or find_default_soundfont(soundfont_dir=args.soundfont_dir)
+    )
     if soundfont is None:
         raise FileNotFoundError(
-            "No SoundFont specified and no default .sf2 found. Pass --soundfont /path/to/piano.sf2."
+            "No SoundFont specified and no default .sf2 found. "
+            "Pass --soundfont /path/to/piano.sf2 or run with --download-soundfont."
         )
 
     config = RenderConfig(
@@ -72,6 +106,7 @@ def main(argv: list[str] | None = None) -> int:
         fluidsynth_bin=args.fluidsynth_bin,
     )
 
+    print(f"Using SoundFont: {soundfont}")
     if args.input_path.is_dir():
         outputs = render_directory(args.input_path, args.output, config=config)
         for path in outputs:

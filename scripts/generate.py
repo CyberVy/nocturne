@@ -22,7 +22,10 @@ def resolve_output_paths(output: Path, num_samples: int) -> list[Path]:
     if output.suffix.lower() in {".mid", ".midi"}:
         if num_samples == 1:
             return [output]
-        return [output.with_name(f"{output.stem}_{idx:03d}{output.suffix}") for idx in range(num_samples)]
+        return [
+            output.with_name(f"{output.stem}_{idx:03d}{output.suffix}")
+            for idx in range(num_samples)
+        ]
     return [output / f"sample_{idx:03d}.mid" for idx in range(num_samples)]
 
 
@@ -108,6 +111,22 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional cap on consecutive TIME_SHIFT tokens (e.g., 4 caps silence at <=4s).",
     )
     parser.add_argument(
+        "--style",
+        type=str,
+        default="uncond",
+        help=(
+            "Composer/style conditioning prefix (e.g. 'uncond', 'chopin', 'liszt', "
+            "'debussy', 'rachmaninoff', 'beethoven', 'bach', 'schubert', 'schumann', "
+            "'mozart', 'other', or a full MAESTRO composer name; default: uncond)."
+        ),
+    )
+    parser.add_argument(
+        "--cfg-scale",
+        type=float,
+        default=1.0,
+        help="Classifier-Free Guidance scale (>= 1.0; 1.0 disables CFG; default: 1.0).",
+    )
+    parser.add_argument(
         "--no-cache",
         action="store_true",
         help="Disable incremental KV cache (full-window forward pass; for debugging/benchmarking).",
@@ -137,10 +156,18 @@ def main(argv: list[str] | None = None) -> int:
 
     prompt_tokens: list[int] | None = None
     if args.prompt_midi is not None:
+        if args.prompt_max_tokens is not None and args.prompt_max_tokens < 1:
+            raise ValueError(f"prompt_max_tokens must be >= 1, got {args.prompt_max_tokens}")
+        max_prompt_body = max(1, model.config.max_seq_len - 1)
+        effective_max_tokens = (
+            min(args.prompt_max_tokens, max_prompt_body)
+            if args.prompt_max_tokens is not None
+            else max_prompt_body
+        )
         prompt_tokens = encode_prompt_midi(
             args.prompt_midi,
             tokenizer,
-            max_tokens=args.prompt_max_tokens,
+            max_tokens=effective_max_tokens,
         )
 
     config = GenerationConfig(
@@ -152,6 +179,8 @@ def main(argv: list[str] | None = None) -> int:
         repetition_penalty=args.repetition_penalty,
         repetition_window=args.repetition_window,
         max_consecutive_time_shifts=args.max_consecutive_time_shifts,
+        style=args.style,
+        cfg_scale=args.cfg_scale,
         use_cache=not args.no_cache,
         seed=args.seed,
         allow_eos=not args.no_eos,
@@ -160,14 +189,16 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     output_paths = resolve_output_paths(args.output, args.num_samples)
-    prompt_len = len(prompt_tokens) if prompt_tokens is not None else 1
+    resolved_style = tokenizer.composer_to_style_name(config.style)
+    prompt_len = (len(prompt_tokens) + 1) if prompt_tokens is not None else 2
     prompt_desc = (
         f"prompt={args.prompt_midi} ({prompt_len} tokens)"
         if prompt_tokens is not None
-        else "unconditional (BOS)"
+        else f"from-scratch ({resolved_style}+BOS)"
     )
     print(
         f"Generating {args.num_samples} sample(s) on {device} | {prompt_desc} | "
+        f"style={resolved_style}, cfg_scale={config.cfg_scale}, "
         f"max_new_tokens={config.max_new_tokens}, temp={config.temperature}, "
         f"top_k={config.top_k}, top_p={config.top_p}, "
         f"rep_penalty={config.repetition_penalty}, max_ts={config.max_consecutive_time_shifts}, "

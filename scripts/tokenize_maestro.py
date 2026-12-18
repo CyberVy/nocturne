@@ -1,4 +1,4 @@
-"""Tokenize MAESTRO v3.0.0 MIDI files into compact uint16 split shards."""
+"""Tokenize MAESTRO v3.0.0 MIDI files into compact uint16 v2 split shards."""
 
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ def tokenize_maestro(
     tokenizer: PianoTokenizer | None = None,
     max_tracks: int | None = None,
 ) -> dict[str, SplitShardStats]:
-    """Encode MAESTRO MIDI tracks per split and write uint16 shards + metadata.json."""
+    """Encode MAESTRO MIDI tracks per split and write v2 uint16 shards + metadata.json."""
     active_tokenizer = tokenizer or PianoTokenizer()
     tracks = load_maestro_metadata(data_dir, verify_files=True)
     split_stats: dict[str, SplitShardStats] = {}
@@ -38,10 +38,19 @@ def tokenize_maestro(
             split_tracks = split_tracks[:max_tracks]
 
         sequences: list[list[int]] = []
+        styles: list[int] = []
         split_start = time.perf_counter()
         total_tracks = len(split_tracks)
         for idx, track in enumerate(split_tracks, start=1):
-            sequences.append(active_tokenizer.encode_midi_file(track.midi_path))
+            sequences.append(
+                active_tokenizer.encode_midi_file(
+                    track.midi_path,
+                    add_bos=True,
+                    add_eos=True,
+                    style=None,
+                )
+            )
+            styles.append(active_tokenizer.composer_to_style_token(track.canonical_composer))
             if idx % 100 == 0 and idx < total_tracks:
                 elapsed = time.perf_counter() - split_start
                 print(
@@ -53,7 +62,8 @@ def tokenize_maestro(
             output_dir=output_dir,
             split=split,
             sequences=sequences,
-            vocab_size=active_tokenizer.vocab_size,
+            styles=styles,
+            tokenizer=active_tokenizer,
         )
         split_stats[split] = stats
 
@@ -63,7 +73,7 @@ def tokenize_maestro(
             f"{stats.total_tokens:>10,} tokens | "
             f"avg={stats.avg_sequence_length:>8.1f} "
             f"(min={stats.min_sequence_length:,}, max={stats.max_sequence_length:,}) | "
-            f"{elapsed:.1f}s",
+            f"styles={len(stats.style_counts)} | {elapsed:.1f}s",
             flush=True,
         )
 
@@ -73,7 +83,7 @@ def tokenize_maestro(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Tokenize MAESTRO v3.0.0 MIDI files into uint16 numpy shards."
+        description="Tokenize MAESTRO v3.0.0 MIDI files into uint16 v2 numpy shards."
     )
     parser.add_argument(
         "--data-dir",

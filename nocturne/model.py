@@ -1,12 +1,10 @@
 """Minimal, transparent Decoder-only Piano Transformer in pure PyTorch.
 
-Supports two Pre-Norm decoder-only variants selectable via ``ModelConfig``:
-  - Phase 1 baseline: learned absolute positional embeddings + LayerNorm + GELU FFN
-  - Phase 1.5 modern: Rotary Position Embeddings (RoPE) + RMSNorm + SwiGLU FFN
-
-Both variants use PyTorch ``scaled_dot_product_attention``, tied token embeddings /
-LM head weights, GPT-2 residual initialization scaling, and optional incremental
-KV caching for fast autoregressive decoding.
+Pre-Norm decoder-only architecture combining Rotary Position Embeddings (RoPE),
+RMSNorm, SwiGLU feed-forward blocks, PyTorch ``scaled_dot_product_attention``,
+tied token embeddings / LM head weights, GPT-2 residual initialization scaling,
+optional gradient checkpointing for training, and incremental KV caching for
+fast autoregressive decoding.
 """
 
 from __future__ import annotations
@@ -19,6 +17,7 @@ from typing import Any, Literal, overload
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch.utils.checkpoint import checkpoint
 
 from nocturne.tokenizer import PAD_TOKEN_ID, PianoTokenizer
 
@@ -28,25 +27,18 @@ DEFAULT_VOCAB_SIZE = PianoTokenizer().vocab_size
 LayerKVCache = tuple[torch.Tensor, torch.Tensor]
 KVCache = list[LayerKVCache]
 
-VALID_POS_ENCODINGS = ("learned", "rope")
-VALID_NORM_TYPES = ("layernorm", "rmsnorm")
-VALID_MLP_TYPES = ("gelu", "swiglu")
-
-# Named presets targeting the 10M-30M parameter range (with default vocab_size=313):
-#   Phase 1 (learned + LayerNorm + GELU, ctx=1024):
-#     - small:         ~11.1M params (6L / 6H / 384D)
-#     - base:          ~19.6M params (6L / 8H / 512D)
-#     - medium:        ~29.0M params (9L / 8H / 512D)
-#   Phase 1.5 modern (RoPE + RMSNorm + SwiGLU, ctx=2048):
-#     - modern_base:   ~19.4M params (6L / 8H / 512D / 1408FF)
-#     - modern_medium: ~29.1M params (9L / 8H / 512D / 1408FF)
+# Named ctx=2048 presets (RoPE + RMSNorm + SwiGLU, vocab_size=300 reference):
+#   - small:  ~10.7M params (6L / 6H / 384D / 1024FF)
+#   - base:   ~19.4M params (6L / 8H / 512D / 1408FF)
+#   - medium: ~29.1M params (9L / 8H / 512D / 1408FF)
+#   - large:  ~38.7M params (12L / 8H / 512D / 1408FF)
 MODEL_PRESETS: dict[str, dict[str, Any]] = {
     "small": {
         "d_model": 384,
         "n_heads": 6,
         "n_layers": 6,
-        "d_ff": 1536,
-        "max_seq_len": 1024,
+        "d_ff": 1024,
+        "max_seq_len": 2048,
         "dropout": 0.1,
         "bias": False,
     },
@@ -54,8 +46,8 @@ MODEL_PRESETS: dict[str, dict[str, Any]] = {
         "d_model": 512,
         "n_heads": 8,
         "n_layers": 6,
-        "d_ff": 2048,
-        "max_seq_len": 1024,
+        "d_ff": 1408,
+        "max_seq_len": 2048,
         "dropout": 0.1,
         "bias": False,
     },
@@ -63,34 +55,19 @@ MODEL_PRESETS: dict[str, dict[str, Any]] = {
         "d_model": 512,
         "n_heads": 8,
         "n_layers": 9,
-        "d_ff": 2048,
-        "max_seq_len": 1024,
-        "dropout": 0.1,
-        "bias": False,
-    },
-    "modern_base": {
-        "d_model": 512,
-        "n_heads": 8,
-        "n_layers": 6,
         "d_ff": 1408,
         "max_seq_len": 2048,
         "dropout": 0.1,
         "bias": False,
-        "pos_encoding": "rope",
-        "norm_type": "rmsnorm",
-        "mlp_type": "swiglu",
     },
-    "modern_medium": {
+    "large": {
         "d_model": 512,
         "n_heads": 8,
-        "n_layers": 9,
+        "n_layers": 12,
         "d_ff": 1408,
         "max_seq_len": 2048,
         "dropout": 0.1,
         "bias": False,
-        "pos_encoding": "rope",
-        "norm_type": "rmsnorm",
-        "mlp_type": "swiglu",
     },
 }
 
@@ -100,18 +77,16 @@ class ModelConfig:
     """Serializable configuration for PianoTransformer."""
 
     vocab_size: int = DEFAULT_VOCAB_SIZE
-    max_seq_len: int = 1024
+    max_seq_len: int = 2048
     d_model: int = 512
     n_heads: int = 8
     n_layers: int = 6
-    d_ff: int = 2048
+    d_ff: int = 1408
     dropout: float = 0.1
     bias: bool = False
     pad_token_id: int = PAD_TOKEN_ID
-    pos_encoding: str = "learned"
-    norm_type: str = "layernorm"
-    mlp_type: str = "gelu"
     rope_theta: float = 10000.0
+    gradient_checkpointing: bool = False
 
     def __post_init__(self) -> None:
         if self.vocab_size < 1:
@@ -136,19 +111,9 @@ class ModelConfig:
             raise ValueError(
                 f"pad_token_id ({self.pad_token_id}) must be in [0, {self.vocab_size})"
             )
-        if self.pos_encoding not in VALID_POS_ENCODINGS:
-            raise ValueError(
-                f"pos_encoding must be one of {VALID_POS_ENCODINGS}, got '{self.pos_encoding}'"
-            )
-        if self.norm_type not in VALID_NORM_TYPES:
-            raise ValueError(
-                f"norm_type must be one of {VALID_NORM_TYPES}, got '{self.norm_type}'"
-            )
-        if self.mlp_type not in VALID_MLP_TYPES:
-            raise ValueError(f"mlp_type must be one of {VALID_MLP_TYPES}, got '{self.mlp_type}'")
         if self.rope_theta <= 0.0:
             raise ValueError(f"rope_theta must be > 0.0, got {self.rope_theta}")
-        if self.pos_encoding == "rope" and self.head_dim % 2 != 0:
+        if self.head_dim % 2 != 0:
             raise ValueError(
                 f"RoPE requires an even head_dim (d_model // n_heads), got {self.head_dim}"
             )
@@ -162,7 +127,6 @@ class ModelConfig:
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> ModelConfig:
-        # Missing Phase 1.5 keys fall back to Phase 1 defaults for checkpoint compatibility.
         return cls(**payload)
 
     @classmethod
@@ -229,14 +193,8 @@ class RMSNorm(nn.Module):
         return x_norm.to(dtype=x.dtype) * self.weight
 
 
-def _build_norm(config: ModelConfig) -> nn.Module:
-    if config.norm_type == "rmsnorm":
-        return RMSNorm(config.d_model)
-    return nn.LayerNorm(config.d_model, bias=config.bias)
-
-
 class CausalSelfAttention(nn.Module):
-    """Multi-head causal self-attention with optional RoPE and incremental KV Cache."""
+    """Multi-head causal self-attention with RoPE and incremental KV Cache."""
 
     def __init__(self, config: ModelConfig) -> None:
         super().__init__()
@@ -251,9 +209,9 @@ class CausalSelfAttention(nn.Module):
     def forward(
         self,
         x: torch.Tensor,
+        rope_cos: torch.Tensor,
+        rope_sin: torch.Tensor,
         *,
-        rope_cos: torch.Tensor | None = None,
-        rope_sin: torch.Tensor | None = None,
         kv_cache: LayerKVCache | None = None,
         use_cache: bool = False,
     ) -> tuple[torch.Tensor, LayerKVCache | None]:
@@ -265,9 +223,8 @@ class CausalSelfAttention(nn.Module):
         v = v.view(batch_size, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
 
         # Rotate Q and K at their absolute positions before appending to past KV cache.
-        if rope_cos is not None and rope_sin is not None:
-            q = apply_rotary_emb(q, rope_cos, rope_sin)
-            k = apply_rotary_emb(k, rope_cos, rope_sin)
+        q = apply_rotary_emb(q, rope_cos, rope_sin)
+        k = apply_rotary_emb(k, rope_cos, rope_sin)
 
         past_len = 0
         if kv_cache is not None:
@@ -305,20 +262,6 @@ class CausalSelfAttention(nn.Module):
         return self.resid_dropout(self.out_proj(attn_out)), present_kv
 
 
-class FeedForward(nn.Module):
-    """Position-wise GELU feed-forward network."""
-
-    def __init__(self, config: ModelConfig) -> None:
-        super().__init__()
-        self.fc_in = nn.Linear(config.d_model, config.d_ff, bias=config.bias)
-        self.activation = nn.GELU()
-        self.fc_out = nn.Linear(config.d_ff, config.d_model, bias=config.bias)
-        self.dropout = nn.Dropout(config.dropout)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.dropout(self.fc_out(self.activation(self.fc_in(x))))
-
-
 class SwiGLUFeedForward(nn.Module):
     """Position-wise SwiGLU feed-forward network: SiLU(gate(x)) * up(x) -> out."""
 
@@ -334,30 +277,27 @@ class SwiGLUFeedForward(nn.Module):
 
 
 class TransformerBlock(nn.Module):
-    """Pre-Norm decoder-only Transformer block."""
+    """Pre-Norm decoder-only Transformer block (RMSNorm + RoPE Attention + SwiGLU)."""
 
     def __init__(self, config: ModelConfig) -> None:
         super().__init__()
-        self.ln_1 = _build_norm(config)
+        self.ln_1 = RMSNorm(config.d_model)
         self.attn = CausalSelfAttention(config)
-        self.ln_2 = _build_norm(config)
-        self.mlp: FeedForward | SwiGLUFeedForward = (
-            SwiGLUFeedForward(config) if config.mlp_type == "swiglu" else FeedForward(config)
-        )
+        self.ln_2 = RMSNorm(config.d_model)
+        self.mlp = SwiGLUFeedForward(config)
 
     def forward(
         self,
         x: torch.Tensor,
-        *,
-        rope_cos: torch.Tensor | None = None,
-        rope_sin: torch.Tensor | None = None,
+        rope_cos: torch.Tensor,
+        rope_sin: torch.Tensor,
         kv_cache: LayerKVCache | None = None,
         use_cache: bool = False,
     ) -> tuple[torch.Tensor, LayerKVCache | None]:
         attn_out, present_kv = self.attn(
             self.ln_1(x),
-            rope_cos=rope_cos,
-            rope_sin=rope_sin,
+            rope_cos,
+            rope_sin,
             kv_cache=kv_cache,
             use_cache=use_cache,
         )
@@ -369,31 +309,23 @@ class TransformerBlock(nn.Module):
 class PianoTransformer(nn.Module):
     """Decoder-only autoregressive Transformer for solo piano MIDI token sequences."""
 
-    rope_cos: torch.Tensor | None
-    rope_sin: torch.Tensor | None
+    rope_cos: torch.Tensor
+    rope_sin: torch.Tensor
 
     def __init__(self, config: ModelConfig) -> None:
         super().__init__()
         self.config = config
 
         self.token_embedding = nn.Embedding(config.vocab_size, config.d_model)
-        if config.pos_encoding == "learned":
-            self.position_embedding: nn.Embedding | None = nn.Embedding(
-                config.max_seq_len, config.d_model
-            )
-            self.register_buffer("rope_cos", None, persistent=False)
-            self.register_buffer("rope_sin", None, persistent=False)
-        else:
-            self.position_embedding = None
-            rope_cos, rope_sin = precompute_rope_freqs(
-                config.head_dim, config.max_seq_len, config.rope_theta
-            )
-            self.register_buffer("rope_cos", rope_cos, persistent=False)
-            self.register_buffer("rope_sin", rope_sin, persistent=False)
+        rope_cos, rope_sin = precompute_rope_freqs(
+            config.head_dim, config.max_seq_len, config.rope_theta
+        )
+        self.register_buffer("rope_cos", rope_cos, persistent=False)
+        self.register_buffer("rope_sin", rope_sin, persistent=False)
 
         self.embed_dropout = nn.Dropout(config.dropout)
         self.blocks = nn.ModuleList([TransformerBlock(config) for _ in range(config.n_layers)])
-        self.ln_final = _build_norm(config)
+        self.ln_final = RMSNorm(config.d_model)
         self.lm_head = nn.Linear(config.d_model, config.vocab_size, bias=False)
 
         # Tie token embedding and output projection weights (counted once in parameters()).
@@ -443,8 +375,7 @@ class PianoTransformer(nn.Module):
         kv_cache: KVCache | None = None,
         use_cache: bool = False,
     ) -> (
-        tuple[torch.Tensor, torch.Tensor | None]
-        | tuple[torch.Tensor, torch.Tensor | None, KVCache]
+        tuple[torch.Tensor, torch.Tensor | None] | tuple[torch.Tensor, torch.Tensor | None, KVCache]
     ):
         """Run autoregressive forward pass with optional incremental KV caching.
 
@@ -492,29 +423,38 @@ class PianoTransformer(nn.Module):
                 f"exceeds model max_seq_len ({self.config.max_seq_len})"
             )
 
-        hidden = self.token_embedding(input_ids)
-        rope_cos: torch.Tensor | None = None
-        rope_sin: torch.Tensor | None = None
-        if self.position_embedding is not None:
-            positions = torch.arange(past_len, total_len, device=input_ids.device)
-            hidden = hidden + self.position_embedding(positions)
-        else:
-            assert self.rope_cos is not None and self.rope_sin is not None
-            rope_cos = self.rope_cos[past_len:total_len]
-            rope_sin = self.rope_sin[past_len:total_len]
+        rope_cos = self.rope_cos[past_len:total_len]
+        rope_sin = self.rope_sin[past_len:total_len]
+        hidden = self.embed_dropout(self.token_embedding(input_ids))
 
-        hidden = self.embed_dropout(hidden)
+        use_checkpoint = (
+            self.config.gradient_checkpointing
+            and self.training
+            and not use_cache
+            and torch.is_grad_enabled()
+        )
 
         present_kv_cache: KVCache = []
         for layer_idx, block in enumerate(self.blocks):
             layer_cache = kv_cache[layer_idx] if kv_cache is not None else None
-            hidden, present_kv = block(
-                hidden,
-                rope_cos=rope_cos,
-                rope_sin=rope_sin,
-                kv_cache=layer_cache,
-                use_cache=use_cache,
-            )
+            if use_checkpoint:
+                hidden, present_kv = checkpoint(
+                    block,
+                    hidden,
+                    rope_cos,
+                    rope_sin,
+                    layer_cache,
+                    False,
+                    use_reentrant=False,
+                )
+            else:
+                hidden, present_kv = block(
+                    hidden,
+                    rope_cos,
+                    rope_sin,
+                    kv_cache=layer_cache,
+                    use_cache=use_cache,
+                )
             if use_cache:
                 assert present_kv is not None
                 present_kv_cache.append(present_kv)
@@ -538,21 +478,9 @@ class PianoTransformer(nn.Module):
             return logits, loss, present_kv_cache
         return logits, loss
 
-    def count_parameters(
-        self,
-        *,
-        trainable_only: bool = True,
-        exclude_position_embedding: bool = False,
-    ) -> int:
+    def count_parameters(self, *, trainable_only: bool = True) -> int:
         """Return unique parameter count (tied input/output embeddings counted once)."""
-        total = sum(p.numel() for p in self.parameters() if not trainable_only or p.requires_grad)
-        if (
-            exclude_position_embedding
-            and self.position_embedding is not None
-            and (not trainable_only or self.position_embedding.weight.requires_grad)
-        ):
-            total -= self.position_embedding.weight.numel()
-        return total
+        return sum(p.numel() for p in self.parameters() if not trainable_only or p.requires_grad)
 
     def configure_optimizers(
         self,

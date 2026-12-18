@@ -1,4 +1,6 @@
-"""Black-box E2E CLI pipeline tests: tokenize -> train -> resume -> export -> generate -> evaluate."""
+"""Black-box E2E CLI pipeline tests for Nocturne v2:
+tokenize -> train -> auto-resume -> export -> generate (uncond + style/CFG + prompt) -> evaluate.
+"""
 
 from __future__ import annotations
 
@@ -47,13 +49,62 @@ def _create_mini_maestro(root: Path) -> Path:
     maestro_dir.mkdir(parents=True)
 
     tracks = [
-        ("Chopin", "Train A", "train", 2018, "2018/train_a.midi", (60, 64, 67, 72, 67, 64, 60, 55)),
-        ("Chopin", "Train B", "train", 2018, "2018/train_b.midi", (62, 65, 69, 74, 69, 65, 62, 57)),
-        ("Liszt", "Train C", "train", 2017, "2017/train_c.midi", (64, 68, 71, 76, 71, 68, 64, 59)),
-        ("Liszt", "Train D", "train", 2017, "2017/train_d.midi", (65, 69, 72, 77, 72, 69, 65, 60)),
-        ("Debussy", "Val A", "validation", 2016, "2016/val_a.midi", (60, 63, 67, 70, 67, 63, 60, 55)),
-        ("Debussy", "Val B", "validation", 2016, "2016/val_b.midi", (62, 66, 69, 74, 69, 66, 62, 57)),
-        ("Ravel", "Test A", "test", 2015, "2015/test_a.midi", (60, 62, 64, 67, 69, 72, 74, 76)),
+        (
+            "Frédéric Chopin",
+            "Train A",
+            "train",
+            2018,
+            "2018/train_a.midi",
+            (60, 64, 67, 72, 67, 64, 60, 55),
+        ),
+        (
+            "Frédéric Chopin",
+            "Train B",
+            "train",
+            2018,
+            "2018/train_b.midi",
+            (62, 65, 69, 74, 69, 65, 62, 57),
+        ),
+        (
+            "Franz Liszt",
+            "Train C",
+            "train",
+            2017,
+            "2017/train_c.midi",
+            (64, 68, 71, 76, 71, 68, 64, 59),
+        ),
+        (
+            "Franz Liszt",
+            "Train D",
+            "train",
+            2017,
+            "2017/train_d.midi",
+            (65, 69, 72, 77, 72, 69, 65, 60),
+        ),
+        (
+            "Claude Debussy",
+            "Val A",
+            "validation",
+            2016,
+            "2016/val_a.midi",
+            (60, 63, 67, 70, 67, 63, 60, 55),
+        ),
+        (
+            "Claude Debussy",
+            "Val B",
+            "validation",
+            2016,
+            "2016/val_b.midi",
+            (62, 66, 69, 74, 69, 66, 62, 57),
+        ),
+        (
+            "Maurice Ravel",
+            "Test A",
+            "test",
+            2015,
+            "2015/test_a.midi",
+            (60, 62, 64, 67, 69, 72, 74, 76),
+        ),
     ]
 
     csv_lines = [
@@ -83,12 +134,12 @@ def _assert_valid_midi(path: Path, *, require_notes: bool = False) -> None:
         assert len(note_ons) >= 1
 
 
-def test_tokenize_train_resume_generate_cli_pipeline(tmp_path: Path) -> None:
+def test_v2_cli_pipeline_tokenize_train_resume_export_generate_evaluate(tmp_path: Path) -> None:
     maestro_root = _create_mini_maestro(tmp_path / "maestro")
-    token_dir = tmp_path / "tokens"
-    ckpt_dir = tmp_path / "checkpoints"
+    token_dir = tmp_path / "tokens_v2"
+    ckpt_dir = tmp_path / "checkpoints_v2"
 
-    # 1) Tokenize MAESTRO splits via CLI.
+    # 1) Tokenize MAESTRO splits with v2 Duration + Style tokenizer via CLI.
     _run_cli(
         "scripts/tokenize_maestro.py",
         "--data-dir",
@@ -96,16 +147,27 @@ def test_tokenize_train_resume_generate_cli_pipeline(tmp_path: Path) -> None:
         "--output-dir",
         str(token_dir),
     )
-    assert (token_dir / "metadata.json").is_file()
+    meta_path = token_dir / "metadata.json"
+    assert meta_path.is_file()
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert meta["format_version"] == "v2"
+    assert meta["tokenizer_config"]["version"] == "v2"
+    assert meta["vocab_size"] == 300
+    assert (token_dir / "train.styles.npy").is_file()
+    assert meta["splits"]["train"]["style_counts"] == {
+        "COMPOSER_CHOPIN": 2,
+        "COMPOSER_LISZT": 2,
+    }
 
-    # 2) Train for 2 steps on CPU via CLI.
+    # 2) Train v2 model with --random-crop, --time-stretch-range, --style-dropout-prob,
+    #    and --gradient-checkpointing on CPU.
     common_train_args = [
         "--token-dir",
         str(token_dir),
         "--output-dir",
         str(ckpt_dir),
         "--preset",
-        "small",
+        "medium",
         "--d-model",
         "64",
         "--n-heads",
@@ -116,6 +178,14 @@ def test_tokenize_train_resume_generate_cli_pipeline(tmp_path: Path) -> None:
         "128",
         "--context-length",
         "32",
+        "--random-crop",
+        "--bos-sample-prob",
+        "0.1",
+        "--time-stretch-range",
+        "0.05",
+        "--style-dropout-prob",
+        "0.15",
+        "--gradient-checkpointing",
         "--batch-size",
         "2",
         "--grad-accum-steps",
@@ -139,141 +209,17 @@ def test_tokenize_train_resume_generate_cli_pipeline(tmp_path: Path) -> None:
     assert "final_step=2" in train_proc.stdout
     latest_ckpt = ckpt_dir / "latest.pt"
     best_ckpt = ckpt_dir / "best.pt"
+    best_inf_ckpt = ckpt_dir / "best_inference.pt"
     assert latest_ckpt.is_file()
     assert best_ckpt.is_file()
-    assert (ckpt_dir / "metrics.jsonl").is_file()
-
-    # 3) Resume training to step 4 via CLI.
-    resume_proc = _run_cli(
-        "scripts/train.py",
-        *common_train_args,
-        "--max-steps",
-        "4",
-        "--resume",
-        str(latest_ckpt),
-    )
-    assert "final_step=4" in resume_proc.stdout
-
-    # 4) Unconditional multi-sample generation via CLI.
-    batch_dir = tmp_path / "unconditional_out"
-    _run_cli(
-        "scripts/generate.py",
-        "--checkpoint",
-        str(best_ckpt),
-        "--output",
-        str(batch_dir),
-        "--num-samples",
-        "2",
-        "--max-new-tokens",
-        "16",
-        "--no-eos",
-        "--temperature",
-        "0.9",
-        "--top-k",
-        "24",
-        "--top-p",
-        "0.95",
-        "--seed",
-        "7",
-        "--device",
-        "cpu",
-    )
-    for idx in range(2):
-        _assert_valid_midi(batch_dir / f"sample_{idx:03d}.mid")
-
-    # 5) Prompt-MIDI continuation via CLI.
-    motif_path = tmp_path / "motif.mid"
-    _write_piano_midi(motif_path, (60, 64, 67, 72))
-    cont_out = tmp_path / "continuation.mid"
-    _run_cli(
-        "scripts/generate.py",
-        "--checkpoint",
-        str(best_ckpt),
-        "--prompt-midi",
-        str(motif_path),
-        "--prompt-max-tokens",
-        "8",
-        "--output",
-        str(cont_out),
-        "--max-new-tokens",
-        "16",
-        "--min-new-tokens",
-        "4",
-        "--seed",
-        "11",
-        "--device",
-        "cpu",
-    )
-    _assert_valid_midi(cont_out, require_notes=True)
-
-
-def test_phase1_5_modern_pipeline_export_and_evaluate_cli(tmp_path: Path) -> None:
-    maestro_root = _create_mini_maestro(tmp_path / "maestro")
-    token_dir = tmp_path / "tokens"
-    ckpt_dir = tmp_path / "checkpoints_modern"
-
-    # 1) Tokenize MAESTRO splits via CLI.
-    _run_cli(
-        "scripts/tokenize_maestro.py",
-        "--data-dir",
-        str(maestro_root),
-        "--output-dir",
-        str(token_dir),
-    )
-
-    # 2) Train modern_base (RoPE + RMSNorm + SwiGLU) with --random-crop on CPU.
-    common_modern_args = [
-        "--token-dir",
-        str(token_dir),
-        "--output-dir",
-        str(ckpt_dir),
-        "--preset",
-        "modern_base",
-        "--d-model",
-        "64",
-        "--n-heads",
-        "4",
-        "--n-layers",
-        "2",
-        "--d-ff",
-        "128",
-        "--context-length",
-        "32",
-        "--random-crop",
-        "--bos-sample-prob",
-        "0.1",
-        "--batch-size",
-        "2",
-        "--grad-accum-steps",
-        "1",
-        "--eval-interval",
-        "2",
-        "--eval-max-batches",
-        "2",
-        "--log-interval",
-        "1",
-        "--save-interval",
-        "2",
-        "--num-workers",
-        "0",
-        "--precision",
-        "fp32",
-        "--device",
-        "cpu",
-    ]
-    train_proc = _run_cli("scripts/train.py", *common_modern_args, "--max-steps", "2")
-    assert "final_step=2" in train_proc.stdout
-    best_ckpt = ckpt_dir / "best.pt"
-    best_inf_ckpt = ckpt_dir / "best_inference.pt"
-    assert (ckpt_dir / "latest.pt").is_file()
-    assert best_ckpt.is_file()
     assert best_inf_ckpt.is_file()
+    assert (ckpt_dir / "metrics.jsonl").is_file()
     assert best_inf_ckpt.stat().st_size < best_ckpt.stat().st_size
 
     # 3) Auto-resume from latest.pt without explicit --resume.
     resume_proc = _run_cli(
         "scripts/train.py",
-        *common_modern_args,
+        *common_train_args,
         "--auto-resume",
         "--max-steps",
         "4",
@@ -294,9 +240,9 @@ def test_phase1_5_modern_pipeline_export_and_evaluate_cli(tmp_path: Path) -> Non
     assert exported_ckpt.is_file()
     assert exported_ckpt.stat().st_size < best_ckpt.stat().st_size
 
-    # 5) Generate directly from compact FP16 best_inference.pt with KV cache,
-    #    sliding-window reset (max_new_tokens > context_length), and sampling guards.
-    gen_dir = tmp_path / "modern_out"
+    # 5) Unconditional multi-sample generation with KV cache, sliding-window reset
+    #    (max_new_tokens=40 > context_length=32), and sampling guards.
+    gen_dir = tmp_path / "v2_out"
     gen_proc = _run_cli(
         "scripts/generate.py",
         "--checkpoint",
@@ -308,6 +254,10 @@ def test_phase1_5_modern_pipeline_export_and_evaluate_cli(tmp_path: Path) -> Non
         "--max-new-tokens",
         "40",
         "--no-eos",
+        "--style",
+        "uncond",
+        "--cfg-scale",
+        "1.0",
         "--temperature",
         "0.9",
         "--top-p",
@@ -324,12 +274,75 @@ def test_phase1_5_modern_pipeline_export_and_evaluate_cli(tmp_path: Path) -> Non
         "cpu",
     )
     assert "tok/s" in gen_proc.stdout
+    assert "style=STYLE_UNCOND" in gen_proc.stdout
     for idx in range(2):
         _assert_valid_midi(gen_dir / f"sample_{idx:03d}.mid")
 
-    # 6) Verify greedy generation CLI with KV cache vs --no-cache from standalone exported weights.
-    cached_mid = tmp_path / "greedy_cached.mid"
-    uncached_mid = tmp_path / "greedy_uncached.mid"
+    # 6) Composer-conditioned generation with Classifier-Free Guidance (CFG) past max_seq_len.
+    chopin_out = gen_dir / "chopin_cfg.mid"
+    cfg_proc = _run_cli(
+        "scripts/generate.py",
+        "--checkpoint",
+        str(best_inf_ckpt),
+        "--output",
+        str(chopin_out),
+        "--max-new-tokens",
+        "40",
+        "--no-eos",
+        "--style",
+        "chopin",
+        "--cfg-scale",
+        "1.8",
+        "--temperature",
+        "0.9",
+        "--top-p",
+        "0.95",
+        "--repetition-penalty",
+        "1.15",
+        "--max-consecutive-time-shifts",
+        "3",
+        "--seed",
+        "23",
+        "--device",
+        "cpu",
+    )
+    assert "style=COMPOSER_CHOPIN" in cfg_proc.stdout
+    assert "cfg_scale=1.8" in cfg_proc.stdout
+    _assert_valid_midi(chopin_out)
+
+    # 7) Prompt-MIDI continuation with style + CFG.
+    motif_path = tmp_path / "motif.mid"
+    _write_piano_midi(motif_path, (60, 64, 67, 72))
+    cont_out = tmp_path / "continuation_liszt.mid"
+    _run_cli(
+        "scripts/generate.py",
+        "--checkpoint",
+        str(best_inf_ckpt),
+        "--prompt-midi",
+        str(motif_path),
+        "--prompt-max-tokens",
+        "8",
+        "--style",
+        "liszt",
+        "--cfg-scale",
+        "1.5",
+        "--output",
+        str(cont_out),
+        "--max-new-tokens",
+        "16",
+        "--min-new-tokens",
+        "4",
+        "--seed",
+        "11",
+        "--device",
+        "cpu",
+    )
+    _assert_valid_midi(cont_out, require_notes=True)
+
+    # 8) Verify greedy generation CLI with KV cache vs --no-cache under CFG across
+    #    a sliding-window reset (max_new_tokens=40 > context_length=32).
+    cached_mid = tmp_path / "greedy_cfg_cached.mid"
+    uncached_mid = tmp_path / "greedy_cfg_uncached.mid"
     for out_path, extra in ((cached_mid, ()), (uncached_mid, ("--no-cache",))):
         _run_cli(
             "scripts/generate.py",
@@ -337,8 +350,12 @@ def test_phase1_5_modern_pipeline_export_and_evaluate_cli(tmp_path: Path) -> Non
             str(exported_ckpt),
             "--output",
             str(out_path),
+            "--style",
+            "chopin",
+            "--cfg-scale",
+            "1.75",
             "--max-new-tokens",
-            "20",
+            "40",
             "--no-eos",
             "--temperature",
             "0.0",
@@ -348,7 +365,7 @@ def test_phase1_5_modern_pipeline_export_and_evaluate_cli(tmp_path: Path) -> Non
         )
     assert cached_mid.read_bytes() == uncached_mid.read_bytes()
 
-    # 7) Evaluate generated MIDI batch via CLI (table + JSON report).
+    # 9) Evaluate generated MIDI batch via CLI (table + JSON report).
     report_path = tmp_path / "metrics_report.json"
     eval_proc = _run_cli(
         "scripts/evaluate_midi.py",
@@ -359,8 +376,8 @@ def test_phase1_5_modern_pipeline_export_and_evaluate_cli(tmp_path: Path) -> Non
     assert "SUMMARY" in eval_proc.stdout
     assert report_path.is_file()
     report = json.loads(report_path.read_text(encoding="utf-8"))
-    assert report["summary"]["file_count"] == 2
-    assert len(report["files"]) == 2
+    assert report["summary"]["file_count"] == 3
+    assert len(report["files"]) == 3
     for entry in report["files"]:
         for key in (
             "note_count",
