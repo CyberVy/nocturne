@@ -25,7 +25,7 @@ dev = [
 include = ["nocturne*"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["e2e"]
 
 [tool.ruff]
 line-length = 100

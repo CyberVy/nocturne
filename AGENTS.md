@@ -2,7 +2,7 @@
 
 - `nocturne/`: Core Python package for MIDI tokenization, dataset pipelines, PyTorch models, training loops, sampling, and audio preview rendering.
 - `scripts/`: Runnable entry scripts (remote environment checks, data preparation, training, generation, rendering).
-- `tests/`: Automated unit and smoke tests (runnable locally without a GPU).
+- `e2e/`: Black-box end-to-end test suites guarding durable external behavioral contracts (runnable locally without a GPU).
 - `cli/`: Local CLI helper utilities.
     - [plan/](cli/plan): heavy-task plan CLI (`npm run plan -- <cmd>`) managing `.agent/plans/<name>/plan.json` state machines, recursive task splitting, conflict detection, and verification gates.
 - `data/`, `checkpoints/`, `outputs/`: Git-ignored runtime directories for datasets, model checkpoints, and generated MIDI/audio samples.
@@ -28,7 +28,7 @@
 - **Root-Cause Refactor Over Patching**: When fixing an issue, after locating the problem, avoid immediately applying a patch-style workaround. First evaluate whether the root cause stems from a local architectural flaw; if so, resolve it through refactoring rather than patching, and inform the developer to seek approval before proceeding.
 - **Style Consistency**: Match existing naming, formatting, type annotations, and import styles in every file. Follow PEP 8 (line length 100).
 - **Dependencies**: Keep dependencies minimal and explicit. Do not add new third-party dependencies or design complex public interfaces without developer approval.
-- **Local & Remote Verification**: After editing Python files, run relevant local unit/smoke tests (CPU-compatible) and syntax/lint checks. When modifying GPU training, data download, or remote rendering scripts, verify execution on the remote GPU environment via `rexec`.
+- **Local & Remote Verification**: After editing Python files, run relevant local `e2e/` checks (CPU-compatible) and syntax/lint checks. When modifying GPU training, data download, or remote rendering scripts, verify execution on the remote GPU environment via `rexec`.
 
 ## Remote GPU Workflow (`rexec`)
 
