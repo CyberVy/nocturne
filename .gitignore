@@ -1,0 +1,29 @@
+# Local agent plans & scratch
+.agent/
+.debug/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+.ruff_cache/
+
+# Data, model checkpoints & generated audio/midi artifacts
+data/
+checkpoints/
+outputs/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.wav
+*.mp3
+*.flac
+*.sf2
+
+# OS & editor
+.DS_Store
+.idea/
+.vscode/

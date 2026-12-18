@@ -1,0 +1,10 @@
+[project]
+name = "nocturne"
+version = "0.1.0"
+description = "Personalized Classical & Romantic piano MIDI generation via Transformer and Reinforcement Learning"
+requires-python = ">=3.10"
+dependencies = []
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
