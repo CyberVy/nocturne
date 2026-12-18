@@ -41,20 +41,44 @@ Early- and mid-stage compute (dataset download, preprocessing, GPU training, MID
 
 ## Heavy Task Workflow
 
-Tasks that are too large to finish reliably in one pass must be split and tracked via the plan CLI (`npm run plan -- <cmd>`, source in [cli/plan/](cli/plan)) before any implementation starts.
+Tasks too large to finish reliably in one pass must be tracked through the plan CLI ([cli/plan/](cli/plan)) before implementation starts. Plan state lives in `.agent/plans/<plan>/plan.json` (git-ignored) — always read and mutate plans exclusively through `npm run plan`, NEVER edit plan JSON files directly.
 
-- **Trigger**: Treat a task as heavy if any of these applies: it has multiple interdependent phases where later steps depend on earlier results, it spans several architectural layers that each need separate verification, its requirements are ambiguous and need design decisions first, or it is unlikely to finish within one session. Touching roughly 10 or more files is a hint, not a trigger by itself; mechanical bulk edits (renames, formatting, uniform replacements) do not count. Small, clear tasks skip this workflow.
-- **CLI as Single Interface**: Plan files live at `.agent/plans/<plan_name>/plan.json` (git-ignored). Always read and mutate plans exclusively through `npm run plan -- ...` — NEVER edit `.agent/plans/` JSON files directly.
-    - Core commands: `list`, `init <plan>` (stdin JSON or `--file`), `approve <plan>`, `status <plan>`, `next <plan>`, `get <plan> <task_id>`, `split <plan> <task_id>` (stdin JSON or `--file`), `start <plan> <task_id>`, `handoff <plan> <task_id>`, `done <plan> <task_id>`, `block <plan> <task_id> --reason "..."`, `unblock <plan> <task_id>`.
-    - Each task specifies `goal`, `write_set` (repo-relative paths/directories), `depends_on`, `constraints`, `acceptance`, and `verify` (shell commands executed as a gate by `done`; use `[]` when no command check applies).
-- **Confirm First**: Run `init <plan>` to create the initial plan (`approved: false`), then stop and present the plan to the developer. Only call `approve <plan>` and begin execution after explicit developer approval.
-- **Recursive Splitting**: Only leaf tasks are executable; container task statuses are derived from their leaves. If a `todo` or `doing` leaf task is still too large for one reliable session, break it down further with `split <plan> <task_id>` until every leaf is an atomic, verifiable unit.
-    - Splits whose child `write_set` stays within the parent's `write_set` are accepted automatically without pausing for re-approval.
-    - Splits that expand beyond the parent's `write_set` are rejected by default (pass `--reapprove` only when expanding scope intentionally, which resets `approved: false` for developer review).
-- **Execution**: Every cold-start executor (sub agent or new session) uses `npm run plan`: check `list` / `next <plan>` to find ready leaves, inspect the assigned leaf with `get <plan> <task_id>` (which includes ancestor constraints and dependency handoffs), transition it with `start`, execute it, record decisions/pitfalls with `handoff`, and finish via `done`. Resume an unfinished plan instead of re-planning. Dispatch sub agents with a pointer prompt instead of copying plan content, e.g. `Run npm run plan -- get <plan> T1.2, execute it, and record handoff via npm run plan -- handoff <plan> T1.2.`
-    - If several unfinished plans exist and the target is unclear, ask the developer which one; do not guess.
-    - If a task is already `doing`, assume a previous executor was interrupted: inspect `git status` / `git diff` first, then continue or redo it.
-    - If the plan conflicts with reality (an assumption does not hold, or the work requires changes beyond the task scope), do not improvise a workaround: run `block <plan> <task_id> --reason "..."` and stop so the developer can revise the plan.
-    - If sub agents are supported, non-overlapping ready leaves (see `parallel_groups` from `next <plan>`) may run in parallel; `start` enforces `write_set` conflict prevention against active `doing` tasks.
-    - If sub agents are not supported, execute at most one or two leaf tasks, then stop and report progress; the developer resumes by starting a new session.
-- **Sub Agent Contract**: A sub agent returns only a short summary (what was done, files changed, verification result, open issues) and records details via `handoff <plan> <task_id>`. The main agent acts as scheduler and calls `done <plan> <task_id>`, which executes the task's `verify` commands as a hard gate before marking the leaf `done`.
+```bash
+npm run plan -- -h
+npm run plan -- <command> -h
+npm run plan -- list
+npm run plan -- next <plan>
+```
+
+- **Trigger**: Use this workflow when a task has multiple interdependent phases, spans several architectural layers needing separate verification, requires design decisions first, or is unlikely to finish in one session. Mechanical bulk edits and small, clear tasks skip it.
+- **Confirm & Resume**: Resume an unfinished plan instead of re-planning (ask if multiple unfinished plans exist). For a new plan, run `init`, stop and present it to the developer, and only `approve` and execute after explicit approval.
+- **Atomic Leaves & Splitting**: Only leaf tasks are executable (container statuses are derived). If a leaf is still too large for one session, break it down with `split` before executing; splits that expand beyond the parent `write_set` require `--reapprove` and developer re-approval.
+- **Recovery & Blocking**: If a leaf is already `doing` from an interrupted run, inspect `git status` / `git diff` first before continuing or redoing. If the plan conflicts with reality, run `block` with a reason and stop rather than improvising a workaround.
+- **Execution & Subagent Contract**: Every cold-start executor uses `get` -> `start` -> execute -> `handoff`. When subagents are supported, non-overlapping ready leaves (`parallel_groups` from `next`) may run in parallel via pointer prompts (e.g. `Run npm run plan -- get <plan> T1.2, execute it, and record handoff via npm run plan -- handoff <plan> T1.2.`); subagents return only a short summary while the main agent runs `done` as the verification gate. Without subagents, finish 1–2 leaves and stop to report progress.
+
+## AI Debugging & Autonomous Troubleshooting
+
+### Verification & Debugging Model (Debug vs. Repro-Script vs. E2E)
+
+Keep runtime debugging, temporary bug reproduction, and permanent tests strictly separated so verification stays high-signal without blocking refactoring or polluting context:
+
+- **Debug Harness & Logs (`.debug/`, git-ignored)**: Live runtime observability and interactive inspection (structured JSONL logs, local dev/debug servers, debug bridges). Used to diagnose live behavior locally without relying on remote or manual deployments.
+- **Repro-Script (`.debug/scripts/`, git-ignored)**: Disposable, incrementally grown reproduction and assertion scripts created for active bug fixes. Lives only for the duration of the debugging loop and is deleted once the fix is verified — never committed as permanent test code.
+- **Permanent Tests (`e2e/`, tracked)**: The **sole** permanent test directory in the repository. Contains only black-box end-to-end suites guarding durable external behavioral contracts (CLI, HTTP/WS APIs, public SDKs, or user-visible flows). Do **not** add white-box unit tests or internal-module mocks: internal implementations evolve frequently through refactoring, and implementation-coupled tests drag down velocity and pollute agent context.
+- **Promotion Rule**: Treat tests as a maintenance liability, not an unbounded asset. Only promote a check from `.debug/scripts/` into `e2e/` when it verifies a high-value external contract worth regressing permanently, and only after explicit developer confirmation.
+
+### Local E2E Verification
+
+- When the repository includes an `e2e/` harness, discover its scripts in `package.json` and run them with `-h` / `--help` for usage, suites, and log paths.
+- Reproduce and verify features, refactors, and bug fixes locally against the self-contained E2E harness rather than relying on remote or manual deployments.
+- When a suite fails, inspect the structured runtime logs and verdicts under `.debug/` to trace the root cause before editing source code.
+
+### Iterative Repro-Script Debugging Loop
+
+For non-trivial stateful, timing-sensitive, interactive, or multi-round bugs, do NOT repeatedly run disposable inline snippets. Instead, maintain a persistent, incrementally growing reproduction script under `.debug/scripts/` (git-ignored) and iterate in a tight red-green loop:
+
+- **Persist & Reuse the Harness**: Save the reproduction and assertion script to `.debug/scripts/<topic>.ts` (runnable via `npx tsx .debug/scripts/<topic>.ts`, invoking local CLIs, APIs, or debug bridges as applicable) so every run produces concise pass/fail output without polluting context with repeated inline code.
+- **Probe-Driven Capture**: When an edge case is not caught by the current script, inject temporary diagnostic probes to record exact state transitions, timing, or event sequences while reproducing it once.
+- **Codify & Verify Red First**: Append the newly captured trigger conditions and assertions into the same `.debug/scripts/<topic>.ts` file (preserving all prior cases to prevent regressions), and run it to confirm it reproduces the failure before editing production code.
+- **Autonomous Fix Loop**: Iterate on the root-cause fix against the accumulated repro script until every case passes reliably. Repeat the probe -> codify -> fix cycle for any remaining edge cases.
+- **Cleanup & Promotion**: Before finishing, remove all temporary diagnostic probes from source files, re-run the full repro script and `npm run check`, and delete the temporary script in `.debug/scripts/` (or ask the developer before promoting durable external-contract checks into `e2e/`).

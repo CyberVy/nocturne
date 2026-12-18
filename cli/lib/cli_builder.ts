@@ -71,12 +71,26 @@ function parse_option_declaration(
 export class Command {
     private readonly option_configs: OptionConfig[] = []
     private handler?: CommandHandler
+    private usage_args = ""
+    private help_details = ""
     public readonly name: string
     public readonly description: string
 
     constructor(name: string, description = "") {
         this.name = name
         this.description = description
+    }
+
+    /** Declare positional argument signature shown in help output (e.g. "<plan> <task_id>"). */
+    public usage(args_signature: string): this {
+        this.usage_args = args_signature.trim()
+        return this
+    }
+
+    /** Append extra details (e.g. JSON payload schema or rules) to command help output. */
+    public details(text: string): this {
+        this.help_details = text.trim()
+        return this
     }
 
     /** Register one option for this command; description is used by built-in help output. */
@@ -95,6 +109,14 @@ export class Command {
         return this.option_configs
     }
 
+    public get args_signature(): string {
+        return this.usage_args
+    }
+
+    public get details_text(): string {
+        return this.help_details
+    }
+
     public async execute(ctx: CommandContext): Promise<void> {
         if (!this.handler) {
             throw new Error(`No action registered for command "${this.name}"`)
@@ -105,6 +127,11 @@ export class Command {
 
 export class CLI {
     private readonly commands = new Map<string, Command>()
+    private readonly program: string
+
+    constructor(program = "") {
+        this.program = program
+    }
 
     /** Register a command by unique name; its description is shown in built-in help. */
     public command(name: string, description = ""): Command {
@@ -204,28 +231,38 @@ export class CLI {
                       row.description ? `  ${row.label.padEnd(label_width)}  ${row.description}` : `  ${row.label}`
                   )
 
-        const lines = [`Usage: ${command.name} [options] [args]`]
+        const prefix = this.program ? `${this.program} ` : ""
+        const args_part = command.args_signature ? ` ${command.args_signature}` : " [args]"
+        const lines = [`Usage: ${prefix}${command.name} [options]${args_part}`]
         if (command.description) {
             lines.push("", command.description)
         }
         lines.push("", "Options:", ...option_lines)
+        if (command.details_text) {
+            lines.push("", command.details_text)
+        }
         return lines.join("\n")
     }
 
     private build_cli_help(): string {
         const commands = Array.from(this.commands.values())
-        const name_width = commands.reduce((max, command) => Math.max(max, command.name.length), 0)
-        const command_lines = commands.map((command) =>
-            command.description ? `  ${command.name.padEnd(name_width)}  ${command.description}` : `  ${command.name}`
+        const labels = commands.map((command) =>
+            command.args_signature ? `${command.name} ${command.args_signature}` : command.name
         )
+        const name_width = labels.reduce((max, label) => Math.max(max, label.length), 0)
+        const command_lines = commands.map((command, index) => {
+            const label = labels[index] ?? command.name
+            return command.description ? `  ${label.padEnd(name_width)}  ${command.description}` : `  ${label}`
+        })
 
+        const prefix = this.program ? `${this.program} ` : ""
         return [
-            "Usage: <command> [options] [args]",
+            `Usage: ${prefix}<command> [options] [args]`,
             "",
             "Commands:",
             ...command_lines,
             "",
-            'Run "<command> --help" for command details.'
+            `Run "${prefix}<command> -h" for command details.`
         ].join("\n")
     }
 
