@@ -154,7 +154,8 @@ def test_v2_cli_pipeline_tokenize_train_resume_export_generate_evaluate(tmp_path
     assert meta["format_version"] == "v2"
     assert meta["tokenizer_config"]["version"] == "v2"
     assert meta["tokenizer_config"]["include_section_tokens"] is True
-    assert meta["vocab_size"] == 305
+    assert meta["tokenizer_config"]["include_countdown_tokens"] is True
+    assert meta["vocab_size"] == 308
     assert (token_dir / "train.styles.npy").is_file()
     assert meta["splits"]["train"]["style_counts"] == {
         "COMPOSER_CHOPIN": 2,
@@ -231,8 +232,8 @@ def test_v2_cli_pipeline_tokenize_train_resume_export_generate_evaluate(tmp_path
     )
     assert "final_step=4" in resume_proc.stdout
 
-    # 4) Standalone compact FP16 weight export CLI + vocab-extension warm-start (300 -> 305)
-    #    with --eos-sample-prob, --section-dropout-prob, and --max-piece-tokens.
+    # 4) Standalone compact FP16 weight export CLI + two-stage vocab-extension warm-start:
+    #    300 -> 305 (--no-countdown-tokens) and 305 -> 308 (with inline COUNTDOWN_30S/15S/5S).
     exported_ckpt = tmp_path / "exported_fp16.pt"
     _run_cli(
         "scripts/export_weights.py",
@@ -246,7 +247,54 @@ def test_v2_cli_pipeline_tokenize_train_resume_export_generate_evaluate(tmp_path
     assert exported_ckpt.is_file()
     assert exported_ckpt.stat().st_size < best_ckpt.stat().st_size
 
-    warm_dir = tmp_path / "checkpoints_warm_start"
+    warm_305_dir = tmp_path / "checkpoints_warm_305"
+    warm_305_proc = _run_cli(
+        "scripts/train.py",
+        "--token-dir",
+        str(token_dir),
+        "--output-dir",
+        str(warm_305_dir),
+        "--init-from",
+        str(exported_ckpt),
+        "--context-length",
+        "32",
+        "--no-countdown-tokens",
+        "--random-crop",
+        "--bos-sample-prob",
+        "0.10",
+        "--eos-sample-prob",
+        "0.15",
+        "--section-dropout-prob",
+        "0.15",
+        "--max-piece-tokens",
+        "100",
+        "--batch-size",
+        "2",
+        "--grad-accum-steps",
+        "1",
+        "--max-steps",
+        "1",
+        "--eval-interval",
+        "1",
+        "--eval-max-batches",
+        "2",
+        "--log-interval",
+        "1",
+        "--save-interval",
+        "1",
+        "--num-workers",
+        "0",
+        "--precision",
+        "fp32",
+        "--device",
+        "cpu",
+    )
+    assert "Warm-starting weights" in warm_305_proc.stdout
+    assert "vocab_ext=300->305" in warm_305_proc.stdout
+    legacy_305_ckpt = warm_305_dir / "best_inference.pt"
+    assert legacy_305_ckpt.is_file()
+
+    warm_dir = tmp_path / "checkpoints_warm_308"
     warm_proc = _run_cli(
         "scripts/train.py",
         "--token-dir",
@@ -254,7 +302,7 @@ def test_v2_cli_pipeline_tokenize_train_resume_export_generate_evaluate(tmp_path
         "--output-dir",
         str(warm_dir),
         "--init-from",
-        str(exported_ckpt),
+        str(legacy_305_ckpt),
         "--context-length",
         "32",
         "--random-crop",
@@ -263,6 +311,8 @@ def test_v2_cli_pipeline_tokenize_train_resume_export_generate_evaluate(tmp_path
         "--eos-sample-prob",
         "0.15",
         "--section-dropout-prob",
+        "0.15",
+        "--countdown-dropout-prob",
         "0.15",
         "--max-piece-tokens",
         "100",
@@ -288,7 +338,7 @@ def test_v2_cli_pipeline_tokenize_train_resume_export_generate_evaluate(tmp_path
         "cpu",
     )
     assert "Warm-starting weights" in warm_proc.stdout
-    assert "vocab_ext=300->305" in warm_proc.stdout
+    assert "vocab_ext=305->308" in warm_proc.stdout
     assert "steps=0->2" in warm_proc.stdout
     assert "final_step=2" in warm_proc.stdout
     assert (warm_dir / "latest.pt").is_file()
@@ -447,8 +497,32 @@ def test_v2_cli_pipeline_tokenize_train_resume_export_generate_evaluate(tmp_path
     )
     _assert_valid_midi(legacy_out)
 
+    legacy_305_out = tmp_path / "legacy_305.mid"
+    _run_cli(
+        "scripts/generate.py",
+        "--checkpoint",
+        str(legacy_305_ckpt),
+        "--output",
+        str(legacy_305_out),
+        "--style",
+        "chopin",
+        "--target-duration-sec",
+        "2.0",
+        "--cfg-scale",
+        "1.4",
+        "--max-new-tokens",
+        "16",
+        "--no-eos",
+        "--seed",
+        "7",
+        "--device",
+        "cpu",
+    )
+    _assert_valid_midi(legacy_305_out)
+
     # 8) Verify greedy generation CLI with KV cache vs --no-cache under CFG + section prefixing
-    #    + --auto-ending across both section transitions and a sliding-window reset.
+    #    + --auto-ending across both section transitions and a sliding-window reset,
+    #    and verify real-time --target-duration-sec cached vs --no-cache equivalence (with prompt).
     cached_mid = tmp_path / "greedy_cfg_cached.mid"
     uncached_mid = tmp_path / "greedy_cfg_uncached.mid"
     for out_path, extra in ((cached_mid, ()), (uncached_mid, ("--no-cache",))):
@@ -476,6 +550,40 @@ def test_v2_cli_pipeline_tokenize_train_resume_export_generate_evaluate(tmp_path
         )
     assert cached_mid.read_bytes() == uncached_mid.read_bytes()
 
+    dur_cached_mid = tmp_path / "greedy_dur_cached.mid"
+    dur_uncached_mid = tmp_path / "greedy_dur_uncached.mid"
+    for out_path, extra in ((dur_cached_mid, ()), (dur_uncached_mid, ("--no-cache",))):
+        dur_proc = _run_cli(
+            "scripts/generate.py",
+            "--checkpoint",
+            str(section_inf_ckpt),
+            "--prompt-midi",
+            str(motif_path),
+            "--prompt-max-tokens",
+            "12",
+            "--output",
+            str(out_path),
+            "--style",
+            "chopin",
+            "--target-duration-sec",
+            "1.5",
+            "--target-ending-ratio",
+            "0.75",
+            "--cfg-scale",
+            "1.75",
+            "--max-new-tokens",
+            "40",
+            "--no-eos",
+            "--temperature",
+            "0.0",
+            "--device",
+            "cpu",
+            *extra,
+        )
+        assert "target_duration_sec=1.5+countdown" in dur_proc.stdout
+        assert "cd=1" in dur_proc.stdout
+    assert dur_cached_mid.read_bytes() == dur_uncached_mid.read_bytes()
+
     # 9) Evaluate generated MIDI batch via CLI (table + JSON report).
     report_path = tmp_path / "metrics_report.json"
     eval_proc = _run_cli(
@@ -499,3 +607,108 @@ def test_v2_cli_pipeline_tokenize_train_resume_export_generate_evaluate(tmp_path
             "repeated_pattern_flag",
         ):
             assert key in entry
+
+    # 10) Black-box CPU DPO alignment pipeline: build_dpo_pairs -> train_dpo -> generate.
+    dpo_pairs_pt = tmp_path / "dpo_pairs" / "pairs.pt"
+    pairs_proc = _run_cli(
+        "scripts/build_dpo_pairs.py",
+        "--checkpoint",
+        str(section_inf_ckpt),
+        "--output",
+        str(dpo_pairs_pt),
+        "--styles",
+        "chopin",
+        "--prompt-midis",
+        str(motif_path),
+        "--prompt-styles",
+        "liszt",
+        "--target-durations",
+        "1.5",
+        "--num-candidates",
+        "3",
+        "--min-margin",
+        "0.0",
+        "--max-new-tokens",
+        "20",
+        "--min-new-tokens",
+        "4",
+        "--prompt-max-tokens",
+        "8",
+        "--temperature",
+        "0.95",
+        "--cfg-scale",
+        "1.3",
+        "--seed",
+        "31",
+        "--device",
+        "cpu",
+    )
+    assert "saved" in pairs_proc.stdout
+    assert dpo_pairs_pt.is_file()
+    assert dpo_pairs_pt.with_suffix(".jsonl").is_file()
+
+    dpo_ckpt_dir = tmp_path / "checkpoints_dpo"
+    dpo_proc = _run_cli(
+        "scripts/train_dpo.py",
+        "--init-from",
+        str(section_inf_ckpt),
+        "--pairs",
+        str(dpo_pairs_pt),
+        "--output-dir",
+        str(dpo_ckpt_dir),
+        "--beta",
+        "0.1",
+        "--nll-weight",
+        "0.05",
+        "--lr",
+        "5e-5",
+        "--min-lr",
+        "5e-6",
+        "--warmup-steps",
+        "1",
+        "--batch-size",
+        "1",
+        "--grad-accum-steps",
+        "1",
+        "--max-steps",
+        "2",
+        "--gradient-checkpointing",
+        "--val-token-dir",
+        str(token_dir),
+        "--val-max-batches",
+        "2",
+        "--eval-interval",
+        "2",
+        "--log-interval",
+        "1",
+        "--precision",
+        "fp32",
+        "--device",
+        "cpu",
+    )
+    assert "final_step=2" in dpo_proc.stdout
+    dpo_inf_ckpt = dpo_ckpt_dir / "best_inference.pt"
+    assert dpo_inf_ckpt.is_file()
+    assert (dpo_ckpt_dir / "metrics.jsonl").is_file()
+
+    dpo_gen_mid = tmp_path / "dpo_generated.mid"
+    _run_cli(
+        "scripts/generate.py",
+        "--checkpoint",
+        str(dpo_inf_ckpt),
+        "--output",
+        str(dpo_gen_mid),
+        "--style",
+        "chopin",
+        "--target-duration-sec",
+        "1.5",
+        "--cfg-scale",
+        "1.3",
+        "--max-new-tokens",
+        "20",
+        "--seed",
+        "17",
+        "--device",
+        "cpu",
+    )
+    _assert_valid_midi(dpo_gen_mid)

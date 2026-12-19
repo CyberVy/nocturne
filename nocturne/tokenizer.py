@@ -1,6 +1,6 @@
-"""Transparent solo-piano MIDI event tokenizer (v2 Duration + Style + Section layout).
+"""Transparent solo-piano MIDI event tokenizer (v2 Duration + Style + Section + Countdown).
 
-Token layout (default config, vocab_size = 305; legacy include_section_tokens=False -> 300):
+Token layout (default config, vocab_size = 308; legacy 305 without countdowns, 300 without sections):
   - Special tokens (3): PAD=0, BOS=1, EOS=2
   - Style / Composer control tokens (11): STYLE_UNCOND, COMPOSER_CHOPIN,
     COMPOSER_LISZT, COMPOSER_DEBUSSY, COMPOSER_RACHMANINOFF, COMPOSER_BEETHOVEN,
@@ -14,6 +14,9 @@ Token layout (default config, vocab_size = 305; legacy include_section_tokens=Fa
   - Section / Progress control tokens (5, appended at IDs 300..304):
     SECTION_UNSPEC, SECTION_OPENING, SECTION_DEVELOPMENT, SECTION_RECAP,
     SECTION_ENDING (preserving IDs 0..299 bit-identically for warm-start)
+  - Conductor Countdown cues (3, appended at IDs 305..307):
+    COUNTDOWN_30S, COUNTDOWN_15S, COUNTDOWN_5S (preserving IDs 0..304
+    bit-identically for zero-re-tokenization warm-start)
 """
 
 from __future__ import annotations
@@ -88,6 +91,12 @@ SECTION_TOKEN_NAMES: tuple[str, ...] = (
     "SECTION_RECAP",
     "SECTION_ENDING",
 )
+COUNTDOWN_THRESHOLDS_MS: tuple[tuple[str, int], ...] = (
+    ("COUNTDOWN_30S", 30_000),
+    ("COUNTDOWN_15S", 15_000),
+    ("COUNTDOWN_5S", 5_000),
+)
+COUNTDOWN_TOKEN_NAMES: tuple[str, ...] = tuple(name for name, _ in COUNTDOWN_THRESHOLDS_MS)
 _SECTION_ALIAS_TO_NAME: dict[str, str] = {
     name.lower(): name for name in SECTION_TOKEN_NAMES
 }
@@ -215,12 +224,15 @@ class TokenizerConfig:
     max_time_shift_ms: int = 1000
     sustain_threshold: int = 64
     include_section_tokens: bool = True
+    include_countdown_tokens: bool = True
 
     def __post_init__(self) -> None:
         if self.version != TOKENIZER_VERSION:
             raise ValueError(
                 f"Unsupported tokenizer version '{self.version}'; expected '{TOKENIZER_VERSION}'"
             )
+        if self.include_countdown_tokens and not self.include_section_tokens:
+            raise ValueError("include_countdown_tokens=True requires include_section_tokens=True")
         if not (0 <= self.min_pitch <= self.max_pitch <= 127):
             raise ValueError(f"Invalid pitch range: {self.min_pitch}..{self.max_pitch}")
         if self.num_duration_bins < 2:
@@ -263,6 +275,10 @@ class TokenizerConfig:
     def num_sections(self) -> int:
         return len(SECTION_TOKEN_NAMES) if self.include_section_tokens else 0
 
+    @property
+    def num_countdowns(self) -> int:
+        return len(COUNTDOWN_TOKEN_NAMES) if self.include_countdown_tokens else 0
+
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
@@ -274,8 +290,10 @@ class TokenizerConfig:
                 f"Unsupported tokenizer version '{version}'; expected '{TOKENIZER_VERSION}'"
             )
         data = dict(payload)
-        # Legacy 300-token manifests/checkpoints omit include_section_tokens.
+        # Legacy 300-token manifests/checkpoints omit include_section_tokens;
+        # legacy 300/305-token manifests/checkpoints omit include_countdown_tokens.
         data.setdefault("include_section_tokens", False)
+        data.setdefault("include_countdown_tokens", False)
         return cls(**data)
 
 
@@ -311,7 +329,22 @@ class PianoTokenizer:
             self.section_development_id = None
             self.section_recap_id = None
             self.section_ending_id = None
-        self.vocab_size = self.section_offset + self.config.num_sections
+        self.countdown_offset = self.section_offset + self.config.num_sections
+        self.has_countdown_tokens = self.config.include_countdown_tokens
+        if self.has_countdown_tokens:
+            self.countdown_30s_id: int | None = self.countdown_offset
+            self.countdown_15s_id: int | None = self.countdown_offset + 1
+            self.countdown_5s_id: int | None = self.countdown_offset + 2
+            self.countdown_schedule_ms: tuple[tuple[int, int], ...] = tuple(
+                (self.countdown_offset + idx, thresh_ms)
+                for idx, (_, thresh_ms) in enumerate(COUNTDOWN_THRESHOLDS_MS)
+            )
+        else:
+            self.countdown_30s_id = None
+            self.countdown_15s_id = None
+            self.countdown_5s_id = None
+            self.countdown_schedule_ms = ()
+        self.vocab_size = self.countdown_offset + self.config.num_countdowns
 
         self._duration_bins_ms = _build_duration_bins_ms(
             num_bins=self.config.num_duration_bins,
@@ -340,6 +373,8 @@ class PianoTokenizer:
         names.extend(["PEDAL_OFF", "PEDAL_ON"])
         if self.has_section_tokens:
             names.extend(SECTION_TOKEN_NAMES)
+        if self.has_countdown_tokens:
+            names.extend(COUNTDOWN_TOKEN_NAMES)
         return names
 
     def token_to_name(self, token_id: int) -> str:
@@ -390,6 +425,12 @@ class PianoTokenizer:
         """Return True if ``token_id`` is a musical-form section/progress token."""
         return self.has_section_tokens and (
             self.section_offset <= token_id < self.section_offset + len(SECTION_TOKEN_NAMES)
+        )
+
+    def is_countdown_token(self, token_id: int) -> bool:
+        """Return True if ``token_id`` is an inline conductor countdown cue token."""
+        return self.has_countdown_tokens and (
+            self.countdown_offset <= token_id < self.countdown_offset + len(COUNTDOWN_TOKEN_NAMES)
         )
 
     def section_to_name(self, section: str | None) -> str:
@@ -695,6 +736,9 @@ class PianoTokenizer:
             token_id = int(raw_token)
             if not (0 <= token_id < self.vocab_size):
                 raise ValueError(f"Token ID {token_id} out of range [0, {self.vocab_size})")
+
+            if self.is_countdown_token(token_id):
+                continue
 
             if self.is_duration_token(token_id):
                 if pending_note is not None:

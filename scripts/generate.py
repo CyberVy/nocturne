@@ -8,6 +8,7 @@ from pathlib import Path
 
 from nocturne.generate import (
     GenerationConfig,
+    compute_sequence_duration_sec,
     encode_prompt_midi,
     generate_tokens,
     load_checkpoint_for_generation,
@@ -142,8 +143,18 @@ def main(argv: list[str] | None = None) -> int:
         type=float,
         default=0.80,
         help=(
-            "Fraction of --max-new-tokens at which --auto-ending switches to SECTION_ENDING "
-            "(default: 0.80)."
+            "Fraction of --max-new-tokens (or --target-duration-sec when set) at which "
+            "section conditioning switches to SECTION_ENDING (default: 0.80)."
+        ),
+    )
+    parser.add_argument(
+        "--target-duration-sec",
+        type=float,
+        default=None,
+        help=(
+            "Target total musical duration in seconds. Tracks actual elapsed TIME_SHIFT "
+            "milliseconds (including any --prompt-midi) and drives section transitions "
+            "from elapsed_sec / target_duration_sec."
         ),
     )
     parser.add_argument(
@@ -210,6 +221,7 @@ def main(argv: list[str] | None = None) -> int:
         section=args.section,
         auto_ending=args.auto_ending,
         target_ending_ratio=args.target_ending_ratio,
+        target_duration_sec=args.target_duration_sec,
         cfg_scale=args.cfg_scale,
         use_cache=not args.no_cache,
         seed=args.seed,
@@ -220,16 +232,22 @@ def main(argv: list[str] | None = None) -> int:
 
     output_paths = resolve_output_paths(args.output, args.num_samples)
     resolved_style = tokenizer.composer_to_style_name(config.style)
+    effective_auto_ending = config.auto_ending or (
+        tokenizer.has_section_tokens and config.target_duration_sec is not None
+    )
     section_desc = ""
     if tokenizer.has_section_tokens:
-        if config.section is None and config.auto_ending:
+        if config.section is None and effective_auto_ending:
             section_desc = f", section=AUTO_ARC->ENDING@{config.target_ending_ratio:.2f}"
         else:
             sec_name = tokenizer.section_to_name(config.section or "unspec")
             ending_note = (
-                f"->ENDING@{config.target_ending_ratio:.2f}" if config.auto_ending else ""
+                f"->ENDING@{config.target_ending_ratio:.2f}" if effective_auto_ending else ""
             )
             section_desc = f", section={sec_name}{ending_note}"
+    if config.target_duration_sec is not None:
+        cd_note = "+countdown" if tokenizer.has_countdown_tokens else ""
+        section_desc += f", target_duration_sec={config.target_duration_sec:.1f}{cd_note}"
 
     prompt_len = (len(prompt_tokens) + prefix_len) if prompt_tokens is not None else prefix_len + 1
     prompt_desc = (
@@ -261,8 +279,12 @@ def main(argv: list[str] | None = None) -> int:
     for idx, (tokens, dest) in enumerate(zip(sequences, output_paths)):
         saved_path = tokenizer.decode_to_file(tokens, dest)
         stop_reason = "EOS" if (tokens and tokens[-1] == tokenizer.eos_id) else "cutoff"
+        dur_sec = compute_sequence_duration_sec(tokens, tokenizer)
+        cd_count = sum(1 for tok in tokens if tokenizer.is_countdown_token(tok))
+        cd_desc = f", cd={cd_count}" if cd_count > 0 else ""
         print(
-            f"  [{idx + 1}/{len(sequences)}] {len(tokens)} tokens ({stop_reason}) -> {saved_path}",
+            f"  [{idx + 1}/{len(sequences)}] {len(tokens)} tokens, {dur_sec:.1f}s{cd_desc} "
+            f"({stop_reason}) -> {saved_path}",
             flush=True,
         )
 

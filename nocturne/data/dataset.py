@@ -402,17 +402,74 @@ def time_stretch_tokens(
     return np.asarray(out, dtype=np.int64)
 
 
+def inject_countdown_tokens(
+    music_slice: np.ndarray,
+    tokenizer: PianoTokenizer,
+) -> np.ndarray:
+    """Insert inline COUNTDOWN_30S/15S/5S cues into an EOS-terminated token slice.
+
+    Computes exact remaining musical milliseconds before EOS from ``TIME_SHIFT`` tokens
+    and inserts each countdown cue once at the earliest onset crossing ``<= 30s / 15s / 5s``
+    remaining (skipping any threshold larger than the slice's total duration).
+    """
+    if not tokenizer.has_countdown_tokens or music_slice.size == 0:
+        return music_slice
+    if int(music_slice[-1]) != tokenizer.eos_id:
+        return music_slice
+
+    ts_start = tokenizer.time_shift_offset
+    ts_end = tokenizer.pedal_off_id
+    step_ms = tokenizer.config.time_step_ms
+    schedule = tokenizer.countdown_schedule_ms
+
+    ts_mask = (music_slice >= ts_start) & (music_slice < ts_end)
+    if not np.any(ts_mask):
+        return music_slice
+
+    total_ms = int(np.sum((music_slice[ts_mask] - ts_start + 1) * step_ms))
+    next_idx = 0
+    while next_idx < len(schedule) and total_ms < schedule[next_idx][1]:
+        next_idx += 1
+    if next_idx >= len(schedule):
+        return music_slice
+
+    out: list[int] = []
+    remaining_ms = total_ms
+    start_pos = 0
+    if int(music_slice[0]) == tokenizer.bos_id:
+        out.append(int(music_slice[0]))
+        start_pos = 1
+
+    while next_idx < len(schedule) and remaining_ms <= schedule[next_idx][1]:
+        out.append(schedule[next_idx][0])
+        next_idx += 1
+
+    for tok in music_slice[start_pos:]:
+        tok_int = int(tok)
+        out.append(tok_int)
+        if ts_start <= tok_int < ts_end:
+            remaining_ms -= (tok_int - ts_start + 1) * step_ms
+            while next_idx < len(schedule) and remaining_ms <= schedule[next_idx][1]:
+                out.append(schedule[next_idx][0])
+                next_idx += 1
+
+    return np.asarray(out, dtype=np.int64)
+
+
 class PianoSequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
     """Memory-mapped PyTorch causal LM dataset over v2 tokenized piano sequences.
 
     When ``use_section_tokens=True`` (default), each item returns ``(input_ids, target_ids)``
     of shape ``(context_length,)`` with a 2-token conditioning prefix
     ``[STYLE_TOKEN, SECTION_TOKEN, *music_slice]`` (with ``target_ids[0] = PAD_TOKEN_ID`` so
-    loss is evaluated purely on music tokens). When ``use_section_tokens=False``, falls back
-    to the legacy 1-token ``[STYLE_TOKEN, *music_slice]`` layout.
+    loss is evaluated purely on music tokens). When ``use_countdown_tokens=True``, EOS-ending
+    windows additionally receive inline ``COUNTDOWN_30S/15S/5S`` cues whose target positions
+    are masked to ``PAD_TOKEN_ID`` so the model never predicts conductor cues. When
+    ``use_section_tokens=False``, falls back to the legacy 1-token ``[STYLE_TOKEN, *music_slice]``
+    layout.
 
-    All stochastic augmentations (pitch transposition, time-stretch, style/section dropout,
-    random-offset cropping, and EOS tail oversampling) are strictly disabled on
+    All stochastic augmentations (pitch transposition, time-stretch, style/section/countdown
+    dropout, random-offset cropping, and EOS tail oversampling) are strictly disabled on
     ``"validation"`` and ``"test"`` splits (and whenever ``augment=False``).
     """
 
@@ -426,16 +483,23 @@ class PianoSequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         time_stretch_range: float = 0.0,
         style_dropout_prob: float = 0.15,
         section_dropout_prob: float = 0.15,
+        countdown_dropout_prob: float = 0.15,
         seed: int | None = None,
         random_crop: bool = False,
         bos_sample_prob: float = 0.0,
         eos_sample_prob: float = 0.15,
         max_piece_tokens: int | None = None,
         use_section_tokens: bool = True,
+        use_countdown_tokens: bool | None = None,
         augment: bool | None = None,
     ) -> None:
         if split not in VALID_SPLITS:
             raise ValueError(f"Invalid split '{split}'; expected one of {VALID_SPLITS}")
+        resolved_use_countdown = (
+            bool(use_section_tokens) if use_countdown_tokens is None else bool(use_countdown_tokens)
+        )
+        if resolved_use_countdown and not use_section_tokens:
+            raise ValueError("use_countdown_tokens=True requires use_section_tokens=True")
         min_ctx = 2 if use_section_tokens else 1
         if context_length < min_ctx:
             raise ValueError(f"context_length must be >= {min_ctx}, got {context_length}")
@@ -450,6 +514,10 @@ class PianoSequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         if not (0.0 <= section_dropout_prob <= 1.0):
             raise ValueError(
                 f"section_dropout_prob must be in [0.0, 1.0], got {section_dropout_prob}"
+            )
+        if not (0.0 <= countdown_dropout_prob <= 1.0):
+            raise ValueError(
+                f"countdown_dropout_prob must be in [0.0, 1.0], got {countdown_dropout_prob}"
             )
         if not (0.0 <= bos_sample_prob <= 1.0):
             raise ValueError(f"bos_sample_prob must be in [0.0, 1.0], got {bos_sample_prob}")
@@ -469,6 +537,7 @@ class PianoSequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         self.split = split
         self.context_length = context_length
         self.use_section_tokens = bool(use_section_tokens)
+        self.use_countdown_tokens = resolved_use_countdown
         self._max_music_len = context_length - 1 if self.use_section_tokens else context_length
         self.stride = self._max_music_len if stride is None else stride
         self.max_piece_tokens = max_piece_tokens
@@ -481,6 +550,9 @@ class PianoSequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         self.style_dropout_prob = float(style_dropout_prob) if self.augment else 0.0
         self.section_dropout_prob = (
             float(section_dropout_prob) if (self.augment and self.use_section_tokens) else 0.0
+        )
+        self.countdown_dropout_prob = (
+            float(countdown_dropout_prob) if (self.augment and self.use_countdown_tokens) else 0.0
         )
         self.random_crop = bool(random_crop) if self.augment else False
         self.bos_sample_prob = (
@@ -496,6 +568,7 @@ class PianoSequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         self.tokenizer_config = replace(
             self.shard.tokenizer_config,
             include_section_tokens=self.use_section_tokens,
+            include_countdown_tokens=self.use_countdown_tokens,
         )
         self.tokenizer = PianoTokenizer(self.tokenizer_config)
         self.vocab_size = self.tokenizer.vocab_size
@@ -608,6 +681,17 @@ class PianoSequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
                 else:
                     music_slice = music_slice[:max_music_len]
 
+        if self.use_countdown_tokens and rel_end >= seq_len:
+            inject_cd = True
+            if self.countdown_dropout_prob > 0.0:
+                u_cd = float(torch.rand((1,), generator=self._rng).item())
+                if u_cd < self.countdown_dropout_prob:
+                    inject_cd = False
+            if inject_cd:
+                music_slice = inject_countdown_tokens(music_slice, self.tokenizer)
+                if music_slice.size > max_music_len:
+                    music_slice = music_slice[-max_music_len:]
+
         style_token = int(self.shard.styles[seq_idx])
         if self.style_dropout_prob > 0.0:
             u_style = float(torch.rand((1,), generator=self._rng).item())
@@ -637,6 +721,10 @@ class PianoSequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
             target_ids[:span] = torch.from_numpy(window[1:])
             # Never penalize predicting SECTION from STYLE; compute loss strictly on music tokens.
             target_ids[0] = self.tokenizer.pad_id
+            if self.use_countdown_tokens:
+                cd_start = self.tokenizer.countdown_offset
+                cd_end = cd_start + self.tokenizer.config.num_countdowns
+                target_ids[(target_ids >= cd_start) & (target_ids < cd_end)] = self.tokenizer.pad_id
         else:
             window = np.empty(valid_len + 1, dtype=np.int64)
             window[0] = style_token

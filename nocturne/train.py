@@ -38,12 +38,14 @@ class TrainConfig:
     time_stretch_range: float = 0.05
     style_dropout_prob: float = 0.15
     section_dropout_prob: float = 0.15
+    countdown_dropout_prob: float = 0.15
     gradient_checkpointing: bool = False
     random_crop: bool = False
     bos_sample_prob: float = 0.0
     eos_sample_prob: float = 0.15
     max_piece_tokens: int | None = None
     use_section_tokens: bool = True
+    use_countdown_tokens: bool = True
     auto_resume: bool = False
     batch_size: int = 16
     grad_accum_steps: int = 4
@@ -119,6 +121,12 @@ class TrainConfig:
             raise ValueError(
                 f"section_dropout_prob must be in [0.0, 1.0], got {self.section_dropout_prob}"
             )
+        if not (0.0 <= self.countdown_dropout_prob <= 1.0):
+            raise ValueError(
+                f"countdown_dropout_prob must be in [0.0, 1.0], got {self.countdown_dropout_prob}"
+            )
+        if self.use_countdown_tokens and not self.use_section_tokens:
+            raise ValueError("use_countdown_tokens=True requires use_section_tokens=True")
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -573,12 +581,14 @@ def _train_loop(
         time_stretch_range=train_config.time_stretch_range,
         style_dropout_prob=train_config.style_dropout_prob,
         section_dropout_prob=train_config.section_dropout_prob,
+        countdown_dropout_prob=train_config.countdown_dropout_prob,
         seed=dataset_seed,
         random_crop=train_config.random_crop,
         bos_sample_prob=train_config.bos_sample_prob,
         eos_sample_prob=train_config.eos_sample_prob,
         max_piece_tokens=train_config.max_piece_tokens,
         use_section_tokens=train_config.use_section_tokens,
+        use_countdown_tokens=train_config.use_countdown_tokens,
     )
     val_dataset = PianoSequenceDataset(
         token_dir=train_config.token_dir,
@@ -589,8 +599,10 @@ def _train_loop(
         time_stretch_range=0.0,
         style_dropout_prob=0.0,
         section_dropout_prob=0.0,
+        countdown_dropout_prob=0.0,
         eos_sample_prob=0.0,
         use_section_tokens=train_config.use_section_tokens,
+        use_countdown_tokens=train_config.use_countdown_tokens,
     )
     if len(train_dataset) == 0:
         raise ValueError(f"Training dataset at {train_config.token_dir} produced 0 chunks")
@@ -629,7 +641,11 @@ def _train_loop(
             old_tok = PianoTokenizer(ckpt_tok_cfg)
             new_tok = PianoTokenizer(tokenizer_config)
             if (
-                replace(ckpt_tok_cfg, include_section_tokens=tokenizer_config.include_section_tokens)
+                replace(
+                    ckpt_tok_cfg,
+                    include_section_tokens=tokenizer_config.include_section_tokens,
+                    include_countdown_tokens=tokenizer_config.include_countdown_tokens,
+                )
                 != tokenizer_config
             ):
                 raise ValueError(
@@ -748,6 +764,11 @@ def _train_loop(
             if train_config.use_section_tokens
             else ", sections=off"
         )
+        cd_label = (
+            f", cd_drop={train_config.countdown_dropout_prob:.2f}"
+            if train_config.use_countdown_tokens
+            else ", countdowns=off"
+        )
         piece_label = (
             f", max_piece_tok={train_config.max_piece_tokens}"
             if train_config.max_piece_tokens is not None
@@ -764,7 +785,7 @@ def _train_loop(
             f"ctx={train_config.context_length}{crop_label}, "
             f"pitch_shift=+/-{train_config.pitch_shift_range}, "
             f"time_stretch=+/-{train_config.time_stretch_range:.2f}, "
-            f"style_drop={train_config.style_dropout_prob:.2f}{sec_label}{piece_label} | "
+            f"style_drop={train_config.style_dropout_prob:.2f}{sec_label}{cd_label}{piece_label} | "
             f"batch={batch_label} | "
             f"steps={start_step}->{train_config.max_steps}",
             flush=True,
