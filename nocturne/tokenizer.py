@@ -1,6 +1,6 @@
-"""Transparent solo-piano MIDI event tokenizer (v2 Duration + Style layout).
+"""Transparent solo-piano MIDI event tokenizer (v2 Duration + Style + Section layout).
 
-Token layout (default config, vocab_size = 300):
+Token layout (default config, vocab_size = 305; legacy include_section_tokens=False -> 300):
   - Special tokens (3): PAD=0, BOS=1, EOS=2
   - Style / Composer control tokens (11): STYLE_UNCOND, COMPOSER_CHOPIN,
     COMPOSER_LISZT, COMPOSER_DEBUSSY, COMPOSER_RACHMANINOFF, COMPOSER_BEETHOVEN,
@@ -11,6 +11,9 @@ Token layout (default config, vocab_size = 300):
   - VELOCITY (32): quantized dynamics bins covering MIDI velocity 1..127
   - TIME_SHIFT (100): 10ms..1000ms in 10ms steps
   - PEDAL (2): PEDAL_OFF, PEDAL_ON for sustain pedal (CC64)
+  - Section / Progress control tokens (5, appended at IDs 300..304):
+    SECTION_UNSPEC, SECTION_OPENING, SECTION_DEVELOPMENT, SECTION_RECAP,
+    SECTION_ENDING (preserving IDs 0..299 bit-identically for warm-start)
 """
 
 from __future__ import annotations
@@ -77,6 +80,52 @@ _COMPOSER_KEYWORD_TO_STYLE: dict[str, str] = {
     "mozart": "COMPOSER_MOZART",
 }
 _WORD_RE = re.compile(r"[a-z]+")
+
+SECTION_TOKEN_NAMES: tuple[str, ...] = (
+    "SECTION_UNSPEC",
+    "SECTION_OPENING",
+    "SECTION_DEVELOPMENT",
+    "SECTION_RECAP",
+    "SECTION_ENDING",
+)
+_SECTION_ALIAS_TO_NAME: dict[str, str] = {
+    name.lower(): name for name in SECTION_TOKEN_NAMES
+}
+_SECTION_ALIAS_TO_NAME.update(
+    {
+        "unspec": "SECTION_UNSPEC",
+        "unspecified": "SECTION_UNSPEC",
+        "none": "SECTION_UNSPEC",
+        "opening": "SECTION_OPENING",
+        "intro": "SECTION_OPENING",
+        "beginning": "SECTION_OPENING",
+        "development": "SECTION_DEVELOPMENT",
+        "dev": "SECTION_DEVELOPMENT",
+        "middle": "SECTION_DEVELOPMENT",
+        "recap": "SECTION_RECAP",
+        "recapitulation": "SECTION_RECAP",
+        "ending": "SECTION_ENDING",
+        "coda": "SECTION_ENDING",
+        "outro": "SECTION_ENDING",
+        "finale": "SECTION_ENDING",
+    }
+)
+
+
+def resolve_section_name(section: str | None) -> str:
+    """Resolve a section name or short alias to its canonical SECTION_* token name."""
+    if section is None:
+        return "SECTION_UNSPEC"
+    normalized = _normalize_ascii_lower(section)
+    if not normalized:
+        return "SECTION_UNSPEC"
+    resolved = _SECTION_ALIAS_TO_NAME.get(normalized)
+    if resolved is None:
+        raise ValueError(
+            f"Unknown section '{section}'; expected one of "
+            "unspec, opening, development, recap, ending"
+        )
+    return resolved
 
 # 120 BPM (500,000 us/beat) with 500 ticks/beat gives exactly 1 tick per millisecond.
 MIDI_TEMPO_US_PER_BEAT = 500_000
@@ -165,6 +214,7 @@ class TokenizerConfig:
     time_step_ms: int = 10
     max_time_shift_ms: int = 1000
     sustain_threshold: int = 64
+    include_section_tokens: bool = True
 
     def __post_init__(self) -> None:
         if self.version != TOKENIZER_VERSION:
@@ -209,6 +259,10 @@ class TokenizerConfig:
     def num_time_shifts(self) -> int:
         return self.max_time_shift_ms // self.time_step_ms
 
+    @property
+    def num_sections(self) -> int:
+        return len(SECTION_TOKEN_NAMES) if self.include_section_tokens else 0
+
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
@@ -219,7 +273,10 @@ class TokenizerConfig:
             raise ValueError(
                 f"Unsupported tokenizer version '{version}'; expected '{TOKENIZER_VERSION}'"
             )
-        return cls(**payload)
+        data = dict(payload)
+        # Legacy 300-token manifests/checkpoints omit include_section_tokens.
+        data.setdefault("include_section_tokens", False)
+        return cls(**data)
 
 
 class PianoTokenizer:
@@ -240,7 +297,21 @@ class PianoTokenizer:
         self.time_shift_offset = self.velocity_offset + self.config.num_velocity_bins
         self.pedal_off_id = self.time_shift_offset + self.config.num_time_shifts
         self.pedal_on_id = self.pedal_off_id + 1
-        self.vocab_size = self.pedal_on_id + 1
+        self.section_offset = self.pedal_on_id + 1
+        self.has_section_tokens = self.config.include_section_tokens
+        if self.has_section_tokens:
+            self.section_unspec_id: int | None = self.section_offset
+            self.section_opening_id: int | None = self.section_offset + 1
+            self.section_development_id: int | None = self.section_offset + 2
+            self.section_recap_id: int | None = self.section_offset + 3
+            self.section_ending_id: int | None = self.section_offset + 4
+        else:
+            self.section_unspec_id = None
+            self.section_opening_id = None
+            self.section_development_id = None
+            self.section_recap_id = None
+            self.section_ending_id = None
+        self.vocab_size = self.section_offset + self.config.num_sections
 
         self._duration_bins_ms = _build_duration_bins_ms(
             num_bins=self.config.num_duration_bins,
@@ -267,6 +338,8 @@ class PianoTokenizer:
         for step in range(1, self.config.num_time_shifts + 1):
             names.append(f"TIME_SHIFT_{step * self.config.time_step_ms}ms")
         names.extend(["PEDAL_OFF", "PEDAL_ON"])
+        if self.has_section_tokens:
+            names.extend(SECTION_TOKEN_NAMES)
         return names
 
     def token_to_name(self, token_id: int) -> str:
@@ -312,6 +385,57 @@ class PianoTokenizer:
     def is_pedal_token(self, token_id: int) -> bool:
         """Return True if ``token_id`` is a sustain pedal token."""
         return token_id in (self.pedal_off_id, self.pedal_on_id)
+
+    def is_section_token(self, token_id: int) -> bool:
+        """Return True if ``token_id`` is a musical-form section/progress token."""
+        return self.has_section_tokens and (
+            self.section_offset <= token_id < self.section_offset + len(SECTION_TOKEN_NAMES)
+        )
+
+    def section_to_name(self, section: str | None) -> str:
+        """Resolve a section alias to its canonical SECTION_* token name."""
+        return resolve_section_name(section)
+
+    def section_to_token(self, section: str | None) -> int:
+        """Resolve a section alias to its token ID (requires include_section_tokens=True)."""
+        if not self.has_section_tokens:
+            raise ValueError("Tokenizer does not include SECTION_* tokens")
+        return self._name_to_id[resolve_section_name(section)]
+
+    def section_token_for_window(
+        self,
+        start: int,
+        window_end: int,
+        seq_len: int,
+        *,
+        eos_anchored: bool = False,
+    ) -> int:
+        """Assign the relative-progress SECTION_* token ID for a window within a piece."""
+        if not self.has_section_tokens:
+            raise ValueError("Tokenizer does not include SECTION_* tokens")
+        assert (
+            self.section_unspec_id is not None
+            and self.section_opening_id is not None
+            and self.section_development_id is not None
+            and self.section_recap_id is not None
+            and self.section_ending_id is not None
+        )
+        if eos_anchored:
+            return self.section_ending_id
+        if seq_len <= 0:
+            return self.section_unspec_id
+        if window_end >= seq_len and start > 0:
+            return self.section_ending_id
+        if start == 0 and window_end >= seq_len:
+            return self.section_opening_id
+        midpoint_progress = (start + 0.5 * (window_end - start)) / float(seq_len)
+        if midpoint_progress < 0.25:
+            return self.section_opening_id
+        if midpoint_progress < 0.60:
+            return self.section_development_id
+        if midpoint_progress < 0.85:
+            return self.section_recap_id
+        return self.section_ending_id
 
     def duration_ms_to_bin(self, duration_ms: float) -> int:
         """Quantize a note duration in milliseconds to the nearest non-linear duration bin."""
@@ -582,7 +706,11 @@ class PianoTokenizer:
             if pending_note is not None:
                 flush_pending_note(default_duration_ticks)
 
-            if token_id in (self.pad_id, self.bos_id) or self.is_style_token(token_id):
+            if (
+                token_id in (self.pad_id, self.bos_id)
+                or self.is_style_token(token_id)
+                or self.is_section_token(token_id)
+            ):
                 continue
             if token_id == self.eos_id:
                 break

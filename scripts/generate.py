@@ -121,6 +121,32 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
+        "--section",
+        type=str,
+        default=None,
+        help=(
+            "Musical-form section prefix (unspec, opening, development, recap, ending). "
+            "Defaults to an automatic musical arc when --auto-ending is set, else unspec."
+        ),
+    )
+    parser.add_argument(
+        "--auto-ending",
+        action="store_true",
+        help=(
+            "Transition the section prefix to SECTION_ENDING near --target-ending-ratio "
+            "so generated pieces conclude naturally with a cadence and EOS."
+        ),
+    )
+    parser.add_argument(
+        "--target-ending-ratio",
+        type=float,
+        default=0.80,
+        help=(
+            "Fraction of --max-new-tokens at which --auto-ending switches to SECTION_ENDING "
+            "(default: 0.80)."
+        ),
+    )
+    parser.add_argument(
         "--cfg-scale",
         type=float,
         default=1.0,
@@ -154,11 +180,12 @@ def main(argv: list[str] | None = None) -> int:
     device = resolve_device(args.device)
     model, tokenizer = load_checkpoint_for_generation(args.checkpoint, device=device)
 
+    prefix_len = 2 if tokenizer.has_section_tokens else 1
     prompt_tokens: list[int] | None = None
     if args.prompt_midi is not None:
         if args.prompt_max_tokens is not None and args.prompt_max_tokens < 1:
             raise ValueError(f"prompt_max_tokens must be >= 1, got {args.prompt_max_tokens}")
-        max_prompt_body = max(1, model.config.max_seq_len - 1)
+        max_prompt_body = max(1, model.config.max_seq_len - prefix_len)
         effective_max_tokens = (
             min(args.prompt_max_tokens, max_prompt_body)
             if args.prompt_max_tokens is not None
@@ -180,6 +207,9 @@ def main(argv: list[str] | None = None) -> int:
         repetition_window=args.repetition_window,
         max_consecutive_time_shifts=args.max_consecutive_time_shifts,
         style=args.style,
+        section=args.section,
+        auto_ending=args.auto_ending,
+        target_ending_ratio=args.target_ending_ratio,
         cfg_scale=args.cfg_scale,
         use_cache=not args.no_cache,
         seed=args.seed,
@@ -190,7 +220,18 @@ def main(argv: list[str] | None = None) -> int:
 
     output_paths = resolve_output_paths(args.output, args.num_samples)
     resolved_style = tokenizer.composer_to_style_name(config.style)
-    prompt_len = (len(prompt_tokens) + 1) if prompt_tokens is not None else 2
+    section_desc = ""
+    if tokenizer.has_section_tokens:
+        if config.section is None and config.auto_ending:
+            section_desc = f", section=AUTO_ARC->ENDING@{config.target_ending_ratio:.2f}"
+        else:
+            sec_name = tokenizer.section_to_name(config.section or "unspec")
+            ending_note = (
+                f"->ENDING@{config.target_ending_ratio:.2f}" if config.auto_ending else ""
+            )
+            section_desc = f", section={sec_name}{ending_note}"
+
+    prompt_len = (len(prompt_tokens) + prefix_len) if prompt_tokens is not None else prefix_len + 1
     prompt_desc = (
         f"prompt={args.prompt_midi} ({prompt_len} tokens)"
         if prompt_tokens is not None
@@ -198,7 +239,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     print(
         f"Generating {args.num_samples} sample(s) on {device} | {prompt_desc} | "
-        f"style={resolved_style}, cfg_scale={config.cfg_scale}, "
+        f"style={resolved_style}{section_desc}, cfg_scale={config.cfg_scale}, "
         f"max_new_tokens={config.max_new_tokens}, temp={config.temperature}, "
         f"top_k={config.top_k}, top_p={config.top_p}, "
         f"rep_penalty={config.repetition_penalty}, max_ts={config.max_consecutive_time_shifts}, "
@@ -219,7 +260,11 @@ def main(argv: list[str] | None = None) -> int:
 
     for idx, (tokens, dest) in enumerate(zip(sequences, output_paths)):
         saved_path = tokenizer.decode_to_file(tokens, dest)
-        print(f"  [{idx + 1}/{len(sequences)}] {len(tokens)} tokens -> {saved_path}", flush=True)
+        stop_reason = "EOS" if (tokens and tokens[-1] == tokenizer.eos_id) else "cutoff"
+        print(
+            f"  [{idx + 1}/{len(sequences)}] {len(tokens)} tokens ({stop_reason}) -> {saved_path}",
+            flush=True,
+        )
 
     total_new_tokens = sum(max(0, len(tokens) - prompt_len) for tokens in sequences)
     tok_per_sec = total_new_tokens / elapsed if elapsed > 0.0 else 0.0

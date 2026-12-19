@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import os
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from nocturne.data.dataset import load_dataset_metadata
 from nocturne.model import MODEL_PRESETS, ModelConfig
+from nocturne.tokenizer import PianoTokenizer
 from nocturne.train import TrainConfig, train
 
 
@@ -69,6 +72,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Train-only probability of dropping style prefix to STYLE_UNCOND for CFG (default: 0.15).",
     )
     parser.add_argument(
+        "--section-dropout-prob",
+        type=float,
+        default=0.15,
+        help="Train-only probability of dropping section prefix to SECTION_UNSPEC (default: 0.15).",
+    )
+    parser.add_argument(
+        "--no-section-tokens",
+        action="store_true",
+        help="Disable SECTION_* musical-form prefix tokens (legacy 300-token v2 layout).",
+    )
+    parser.add_argument(
         "--gradient-checkpointing",
         action="store_true",
         help="Enable activation checkpointing per Transformer block to cut training VRAM.",
@@ -83,6 +97,18 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.0,
         help="Probability of BOS-anchored crop when --random-crop is enabled (default: 0.0).",
+    )
+    parser.add_argument(
+        "--eos-sample-prob",
+        type=float,
+        default=0.15,
+        help="Probability of EOS-anchored tail crop when --random-crop is enabled (default: 0.15).",
+    )
+    parser.add_argument(
+        "--max-piece-tokens",
+        type=int,
+        default=None,
+        help="Optional train-only max sequence length filter for short complete-piece SFT.",
     )
     parser.add_argument("--batch-size", type=int, default=16, help="Micro-batch size.")
     parser.add_argument(
@@ -127,6 +153,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Path to an existing checkpoint (.pt) to resume training from.",
     )
     parser.add_argument(
+        "--init-from",
+        type=Path,
+        default=None,
+        help=(
+            "Path to a checkpoint (.pt, including compact FP16 best_inference.pt) to "
+            "warm-start model weights from with fresh optimizer state and step=0."
+        ),
+    )
+    parser.add_argument(
         "--auto-resume",
         action="store_true",
         help="Automatically resume from <output-dir>/latest.pt if it exists.",
@@ -135,7 +170,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.resume is not None and args.init_from is not None:
+        parser.error("--resume and --init-from are mutually exclusive")
 
     eval_max_batches = None if args.eval_max_batches == 0 else args.eval_max_batches
     context_length = (
@@ -152,9 +190,13 @@ def main(argv: list[str] | None = None) -> int:
         pitch_shift_range=args.pitch_shift_range,
         time_stretch_range=args.time_stretch_range,
         style_dropout_prob=args.style_dropout_prob,
+        section_dropout_prob=args.section_dropout_prob,
         gradient_checkpointing=args.gradient_checkpointing,
         random_crop=args.random_crop,
         bos_sample_prob=args.bos_sample_prob,
+        eos_sample_prob=args.eos_sample_prob,
+        max_piece_tokens=args.max_piece_tokens,
+        use_section_tokens=not args.no_section_tokens,
         auto_resume=args.auto_resume,
         batch_size=args.batch_size,
         grad_accum_steps=args.grad_accum_steps,
@@ -193,21 +235,33 @@ def main(argv: list[str] | None = None) -> int:
 
         if overrides:
             metadata = load_dataset_metadata(args.token_dir)
+            effective_tok = PianoTokenizer(
+                replace(
+                    metadata.tokenizer_config,
+                    include_section_tokens=not args.no_section_tokens,
+                )
+            )
             model_config = ModelConfig.from_preset(
                 args.preset,
-                vocab_size=metadata.vocab_size,
+                vocab_size=effective_tok.vocab_size,
                 max_seq_len=context_length,
                 gradient_checkpointing=args.gradient_checkpointing,
                 **overrides,
             )
 
-    result = train(train_config, model_config=model_config, resume_from=args.resume)
-    print(
-        f"Done! final_step={result.final_step} | best_val_loss={result.best_val_loss:.4f} | "
-        f"latest={result.latest_checkpoint} | best={result.best_checkpoint} | "
-        f"best_inference={result.best_inference_checkpoint}",
-        flush=True,
+    result = train(
+        train_config,
+        model_config=model_config,
+        resume_from=args.resume,
+        init_from=args.init_from,
     )
+    if int(os.environ.get("RANK", "0")) == 0:
+        print(
+            f"Done! final_step={result.final_step} | best_val_loss={result.best_val_loss:.4f} | "
+            f"latest={result.latest_checkpoint} | best={result.best_checkpoint} | "
+            f"best_inference={result.best_inference_checkpoint}",
+            flush=True,
+        )
     return 0
 
 

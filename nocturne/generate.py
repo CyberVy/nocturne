@@ -1,10 +1,11 @@
-"""Autoregressive MIDI token generation for PianoTransformer (v2 Style + CFG).
+"""Autoregressive MIDI token generation for PianoTransformer (v2 Style + Section + CFG).
 
 Strictly decoupled from audio rendering: this module loads a PianoTransformer
 checkpoint, encodes optional MIDI prompts, runs autoregressive sampling
-(composer/style prefix conditioning, batched Classifier-Free Guidance,
-incremental KV caching with style-preserving sliding-window resets, repetition
-penalty, consecutive time-shift capping, temperature, top-k, top-p, control-token
+(composer/style and musical-form section prefix conditioning, automatic
+ending-phase transition, batched Classifier-Free Guidance, incremental KV
+caching with prefix-preserving sliding-window resets, repetition penalty,
+consecutive time-shift capping, temperature, top-k, top-p, control-token
 masking, and EOS early stopping), and returns token sequences ready for MIDI decoding.
 """
 
@@ -41,6 +42,9 @@ class GenerationConfig:
     repetition_window: int = 64
     max_consecutive_time_shifts: int | None = None
     style: str = "uncond"
+    section: str | None = None
+    auto_ending: bool = False
+    target_ending_ratio: float = 0.80
     cfg_scale: float = 1.0
     use_cache: bool = True
     seed: int | None = None
@@ -69,6 +73,10 @@ class GenerationConfig:
             raise ValueError(
                 "max_consecutive_time_shifts must be >= 1 when set, "
                 f"got {self.max_consecutive_time_shifts}"
+            )
+        if not (0.0 <= self.target_ending_ratio <= 1.0):
+            raise ValueError(
+                f"target_ending_ratio must be in [0.0, 1.0], got {self.target_ending_ratio}"
             )
         if not math.isfinite(self.cfg_scale) or self.cfg_scale < 1.0:
             raise ValueError(f"cfg_scale must be finite and >= 1.0, got {self.cfg_scale}")
@@ -286,11 +294,15 @@ def sample_next_token(
     return torch.multinomial(probs, num_samples=1, generator=generator)
 
 
-def _build_context_window(sequences: torch.Tensor, tail_start: int) -> torch.Tensor:
-    """Return `[style_token] + sequences[:, tail_start:]` preserving the leading style prefix."""
-    if tail_start <= 1:
+def _build_context_window(
+    sequences: torch.Tensor,
+    tail_start: int,
+    prefix_len: int,
+) -> torch.Tensor:
+    """Return `[prefix_tokens] + sequences[:, tail_start:]` preserving style/section prefixes."""
+    if tail_start <= prefix_len:
         return sequences
-    return torch.cat([sequences[:, :1], sequences[:, tail_start:]], dim=1)
+    return torch.cat([sequences[:, :prefix_len], sequences[:, tail_start:]], dim=1)
 
 
 def _build_cfg_batch(cond_window: torch.Tensor, style_uncond_id: int) -> torch.Tensor:
@@ -300,21 +312,57 @@ def _build_cfg_batch(cond_window: torch.Tensor, style_uncond_id: int) -> torch.T
     return torch.cat([cond_window, uncond_window], dim=0)
 
 
+def _target_section_for_step(
+    step: int,
+    *,
+    max_new_tokens: int,
+    base_section_id: int,
+    auto_ending: bool,
+    target_ending_ratio: float,
+    auto_arc: bool,
+    tokenizer: PianoTokenizer,
+) -> int:
+    """Resolve the active SECTION_* token ID for generation step ``step``."""
+    if not auto_ending:
+        return base_section_id
+    assert (
+        tokenizer.section_opening_id is not None
+        and tokenizer.section_development_id is not None
+        and tokenizer.section_recap_id is not None
+        and tokenizer.section_ending_id is not None
+    )
+    ending_step = int(max_new_tokens * target_ending_ratio)
+    if step >= ending_step:
+        return tokenizer.section_ending_id
+    if not auto_arc:
+        return base_section_id
+    ratio = step / float(ending_step)
+    if ratio < 0.30:
+        return tokenizer.section_opening_id
+    if ratio < 0.70:
+        return tokenizer.section_development_id
+    return tokenizer.section_recap_id
+
+
 def _prepare_prompt_batch(
     prompt_tokens: Sequence[int] | torch.Tensor | None,
     *,
     style_token_id: int,
+    section_token_id: int | None,
     tokenizer: PianoTokenizer,
     num_samples: int,
     vocab_size: int,
     device: torch.device,
 ) -> torch.Tensor:
-    """Normalize prompt tokens into the unified v2 prefix layout ``[style_token, ...]``."""
+    """Normalize prompt tokens into ``[style, (section,) ...]`` prefix layout."""
     if num_samples < 1:
         raise ValueError(f"num_samples must be >= 1, got {num_samples}")
 
+    prefix_ids = (
+        [style_token_id, section_token_id] if section_token_id is not None else [style_token_id]
+    )
     if prompt_tokens is None:
-        base = torch.tensor([style_token_id, tokenizer.bos_id], dtype=torch.long, device=device)
+        base = torch.tensor([*prefix_ids, tokenizer.bos_id], dtype=torch.long, device=device)
         return base.unsqueeze(0).expand(num_samples, -1).clone()
 
     tensor = (
@@ -336,6 +384,12 @@ def _prepare_prompt_batch(
             tensor = tensor[1:]
             if tensor.numel() == 0:
                 raise ValueError("prompt_tokens must contain at least 1 token after style prefix")
+        if tokenizer.has_section_tokens and tokenizer.is_section_token(int(tensor[0].item())):
+            tensor = tensor[1:]
+            if tensor.numel() == 0:
+                raise ValueError(
+                    "prompt_tokens must contain at least 1 token after section prefix"
+                )
         body = tensor.unsqueeze(0).expand(num_samples, -1)
     elif tensor.ndim == 2:
         batch_size, prompt_len = tensor.shape
@@ -365,10 +419,27 @@ def _prepare_prompt_batch(
                 raise ValueError("prompt_tokens must contain at least 1 token after style prefix")
         elif bool(starts_with_style.any().item()):
             raise ValueError("2D prompt_tokens must either all start with a style token or none")
+
+        if tokenizer.has_section_tokens:
+            sec_col = body[:, 0]
+            sec_end = tokenizer.section_offset + tokenizer.config.num_sections
+            starts_with_sec = (sec_col >= tokenizer.section_offset) & (sec_col < sec_end)
+            if bool(starts_with_sec.all().item()):
+                body = body[:, 1:]
+                if body.size(1) == 0:
+                    raise ValueError(
+                        "prompt_tokens must contain at least 1 token after section prefix"
+                    )
+            elif bool(starts_with_sec.any().item()):
+                raise ValueError(
+                    "2D prompt_tokens must either all start with a section token or none"
+                )
     else:
         raise ValueError(f"Expected 1D or 2D prompt_tokens, got shape {tuple(tensor.shape)}")
 
-    prefix = torch.full((body.size(0), 1), style_token_id, dtype=torch.long, device=device)
+    prefix = torch.tensor(prefix_ids, dtype=torch.long, device=device).unsqueeze(0).expand(
+        body.size(0), -1
+    )
     return torch.cat([prefix, body], dim=1)
 
 
@@ -384,13 +455,13 @@ def generate_tokens(
 ) -> list[list[int]]:
     """Generate one or more v2 MIDI token sequences autoregressively.
 
-    Prefixes every sequence with its resolved v2 style token (``[STYLE, BOS]`` for
-    from-scratch generation or ``[STYLE, BOS, events...]`` for prompt continuation),
-    supports batched Classifier-Free Guidance (``cfg_scale > 1.0`` with conditional
-    styles), uses incremental KV caching with style-preserving sliding-window resets
-    past ``max_seq_len``, applies CTRL repetition penalty and consecutive time-shift
-    capping, suppresses PAD/BOS/style control tokens, and stops early once every
-    sequence in the batch emits ``config.eos_token_id`` (when ``allow_eos=True``).
+    Prefixes every sequence with its resolved style token (and musical-form section
+    token when the tokenizer includes ``SECTION_*`` tokens: ``[STYLE, SECTION, BOS, ...]``),
+    supports ``auto_ending`` phase transition into ``SECTION_ENDING`` near
+    ``target_ending_ratio``, supports batched Classifier-Free Guidance, uses incremental
+    KV caching with prefix-preserving sliding-window resets past ``max_seq_len``, applies
+    CTRL repetition penalty and consecutive time-shift capping, suppresses PAD/BOS/style/
+    section control tokens, and stops early once every sequence emits ``EOS``.
     """
     cfg = config or GenerationConfig()
     active_tokenizer = tokenizer if tokenizer is not None else PianoTokenizer()
@@ -407,14 +478,39 @@ def generate_tokens(
             f"{active_tokenizer.note_on_offset}) exceeds model vocab_size ({vocab_size})"
         )
 
+    has_sections = active_tokenizer.has_section_tokens
+    if has_sections and (
+        active_tokenizer.section_offset + active_tokenizer.config.num_sections > vocab_size
+    ):
+        raise ValueError(
+            f"Tokenizer section tokens exceed model vocab_size ({vocab_size})"
+        )
+    if not has_sections and (cfg.section is not None or cfg.auto_ending):
+        raise ValueError(
+            "Checkpoint tokenizer does not include SECTION_* tokens; "
+            "cannot use section or auto_ending conditioning"
+        )
+
     style_token_id = active_tokenizer.composer_to_style_token(cfg.style)
     style_uncond_id = active_tokenizer.style_uncond_id
     use_cfg = cfg.cfg_scale > 1.0 and style_token_id != style_uncond_id
 
+    section_token_id: int | None = None
+    auto_arc = False
+    if has_sections:
+        if cfg.section is None:
+            auto_arc = cfg.auto_ending
+            initial_section = "opening" if cfg.auto_ending else "unspec"
+        else:
+            initial_section = cfg.section
+        section_token_id = active_tokenizer.section_to_token(initial_section)
+
+    prefix_len = 2 if has_sections else 1
     resolved_device = next(model.parameters()).device if device is None else resolve_device(device)
     sequences = _prepare_prompt_batch(
         prompt_tokens,
         style_token_id=style_token_id,
+        section_token_id=section_token_id,
         tokenizer=active_tokenizer,
         num_samples=num_samples,
         vocab_size=vocab_size,
@@ -434,15 +530,19 @@ def generate_tokens(
             )
         consecutive_ts = _count_trailing_time_shifts(sequences, ts_start, ts_end)
 
-    base_forbidden = tuple(
-        dict.fromkeys(
-            (
-                cfg.pad_token_id,
-                active_tokenizer.bos_id,
-                *range(active_tokenizer.style_offset, active_tokenizer.note_on_offset),
+    forbidden_ids: list[int] = [
+        cfg.pad_token_id,
+        active_tokenizer.bos_id,
+        *range(active_tokenizer.style_offset, active_tokenizer.note_on_offset),
+    ]
+    if has_sections:
+        forbidden_ids.extend(
+            range(
+                active_tokenizer.section_offset,
+                active_tokenizer.section_offset + active_tokenizer.config.num_sections,
             )
         )
-    )
+    base_forbidden = tuple(dict.fromkeys(forbidden_ids))
     forbidden_with_eos = (*base_forbidden, cfg.eos_token_id)
 
     generator: torch.Generator | None = None
@@ -452,25 +552,42 @@ def generate_tokens(
 
     batch_size = sequences.size(0)
     max_seq_len = model.config.max_seq_len
-    window_keep_len = min(max_seq_len, max(2, max_seq_len // 2))
-    tail_start = max(1, sequences.size(1) - (max_seq_len - 1))
+    window_keep_len = min(max_seq_len, max(prefix_len + 1, max_seq_len // 2))
+    tail_start = max(prefix_len, sequences.size(1) - (max_seq_len - prefix_len))
     finished = torch.zeros(batch_size, dtype=torch.bool, device=resolved_device)
     end_lengths = torch.full((batch_size,), -1, dtype=torch.long, device=resolved_device)
 
+    current_section_id = section_token_id
     kv_cache: KVCache | None = None
 
     was_training = model.training
     model.eval()
     try:
         for step in range(cfg.max_new_tokens):
-            window_len = 1 + (sequences.size(1) - tail_start)
+            if has_sections and cfg.auto_ending:
+                assert section_token_id is not None and current_section_id is not None
+                desired_section_id = _target_section_for_step(
+                    step,
+                    max_new_tokens=cfg.max_new_tokens,
+                    base_section_id=section_token_id,
+                    auto_ending=True,
+                    target_ending_ratio=cfg.target_ending_ratio,
+                    auto_arc=auto_arc,
+                    tokenizer=active_tokenizer,
+                )
+                if desired_section_id != current_section_id:
+                    sequences[:, 1] = desired_section_id
+                    current_section_id = desired_section_id
+                    kv_cache = None
+
+            window_len = prefix_len + (sequences.size(1) - tail_start)
             if window_len > max_seq_len:
-                tail_start = sequences.size(1) - max(0, window_keep_len - 1)
+                tail_start = sequences.size(1) - max(0, window_keep_len - prefix_len)
                 kv_cache = None
 
             if cfg.use_cache:
                 if kv_cache is None:
-                    context = _build_context_window(sequences, tail_start)
+                    context = _build_context_window(sequences, tail_start, prefix_len)
                     model_input = _build_cfg_batch(context, style_uncond_id) if use_cfg else context
                     logits, _, kv_cache = model(model_input, use_cache=True)
                 else:
@@ -480,7 +597,7 @@ def generate_tokens(
                     )
                     logits, _, kv_cache = model(model_input, kv_cache=kv_cache, use_cache=True)
             else:
-                context = _build_context_window(sequences, tail_start)
+                context = _build_context_window(sequences, tail_start, prefix_len)
                 model_input = _build_cfg_batch(context, style_uncond_id) if use_cfg else context
                 logits, _ = model(model_input)
 

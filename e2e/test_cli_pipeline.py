@@ -1,5 +1,6 @@
-"""Black-box E2E CLI pipeline tests for Nocturne v2:
-tokenize -> train -> auto-resume -> export -> generate (uncond + style/CFG + prompt) -> evaluate.
+"""Black-box E2E CLI pipeline tests for Nocturne v2 + Musical-Form Sections:
+tokenize -> train (300-vocab legacy) -> auto-resume -> export -> vocab-extension warm-start
+(300 -> 305 with SECTION_*) -> generate (uncond + style/CFG + auto-ending + prompt) -> evaluate.
 """
 
 from __future__ import annotations
@@ -152,15 +153,16 @@ def test_v2_cli_pipeline_tokenize_train_resume_export_generate_evaluate(tmp_path
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
     assert meta["format_version"] == "v2"
     assert meta["tokenizer_config"]["version"] == "v2"
-    assert meta["vocab_size"] == 300
+    assert meta["tokenizer_config"]["include_section_tokens"] is True
+    assert meta["vocab_size"] == 305
     assert (token_dir / "train.styles.npy").is_file()
     assert meta["splits"]["train"]["style_counts"] == {
         "COMPOSER_CHOPIN": 2,
         "COMPOSER_LISZT": 2,
     }
 
-    # 2) Train v2 model with --random-crop, --time-stretch-range, --style-dropout-prob,
-    #    and --gradient-checkpointing on CPU.
+    # 2) Train legacy 300-vocab v2 model (--no-section-tokens) with --random-crop,
+    #    --time-stretch-range, --style-dropout-prob, and --gradient-checkpointing on CPU.
     common_train_args = [
         "--token-dir",
         str(token_dir),
@@ -178,8 +180,11 @@ def test_v2_cli_pipeline_tokenize_train_resume_export_generate_evaluate(tmp_path
         "128",
         "--context-length",
         "32",
+        "--no-section-tokens",
         "--random-crop",
         "--bos-sample-prob",
+        "0.1",
+        "--eos-sample-prob",
         "0.1",
         "--time-stretch-range",
         "0.05",
@@ -226,7 +231,8 @@ def test_v2_cli_pipeline_tokenize_train_resume_export_generate_evaluate(tmp_path
     )
     assert "final_step=4" in resume_proc.stdout
 
-    # 4) Standalone compact FP16 weight export CLI.
+    # 4) Standalone compact FP16 weight export CLI + vocab-extension warm-start (300 -> 305)
+    #    with --eos-sample-prob, --section-dropout-prob, and --max-piece-tokens.
     exported_ckpt = tmp_path / "exported_fp16.pt"
     _run_cli(
         "scripts/export_weights.py",
@@ -240,13 +246,82 @@ def test_v2_cli_pipeline_tokenize_train_resume_export_generate_evaluate(tmp_path
     assert exported_ckpt.is_file()
     assert exported_ckpt.stat().st_size < best_ckpt.stat().st_size
 
-    # 5) Unconditional multi-sample generation with KV cache, sliding-window reset
-    #    (max_new_tokens=40 > context_length=32), and sampling guards.
+    warm_dir = tmp_path / "checkpoints_warm_start"
+    warm_proc = _run_cli(
+        "scripts/train.py",
+        "--token-dir",
+        str(token_dir),
+        "--output-dir",
+        str(warm_dir),
+        "--init-from",
+        str(exported_ckpt),
+        "--context-length",
+        "32",
+        "--random-crop",
+        "--bos-sample-prob",
+        "0.10",
+        "--eos-sample-prob",
+        "0.15",
+        "--section-dropout-prob",
+        "0.15",
+        "--max-piece-tokens",
+        "100",
+        "--batch-size",
+        "2",
+        "--grad-accum-steps",
+        "1",
+        "--max-steps",
+        "2",
+        "--eval-interval",
+        "2",
+        "--eval-max-batches",
+        "2",
+        "--log-interval",
+        "1",
+        "--save-interval",
+        "2",
+        "--num-workers",
+        "0",
+        "--precision",
+        "fp32",
+        "--device",
+        "cpu",
+    )
+    assert "Warm-starting weights" in warm_proc.stdout
+    assert "vocab_ext=300->305" in warm_proc.stdout
+    assert "steps=0->2" in warm_proc.stdout
+    assert "final_step=2" in warm_proc.stdout
+    assert (warm_dir / "latest.pt").is_file()
+    section_inf_ckpt = warm_dir / "best_inference.pt"
+    assert section_inf_ckpt.is_file()
+
+    conflict_proc = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts/train.py"),
+            "--token-dir",
+            str(token_dir),
+            "--output-dir",
+            str(warm_dir),
+            "--resume",
+            str(latest_ckpt),
+            "--init-from",
+            str(exported_ckpt),
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert conflict_proc.returncode != 0
+
+    # 5) Unconditional multi-sample generation on 305-vocab section checkpoint with KV cache,
+    #    sliding-window reset (max_new_tokens=40 > context_length=32), and sampling guards.
     gen_dir = tmp_path / "v2_out"
     gen_proc = _run_cli(
         "scripts/generate.py",
         "--checkpoint",
-        str(best_inf_ckpt),
+        str(section_inf_ckpt),
         "--output",
         str(gen_dir),
         "--num-samples",
@@ -275,22 +350,27 @@ def test_v2_cli_pipeline_tokenize_train_resume_export_generate_evaluate(tmp_path
     )
     assert "tok/s" in gen_proc.stdout
     assert "style=STYLE_UNCOND" in gen_proc.stdout
+    assert "section=SECTION_UNSPEC" in gen_proc.stdout
     for idx in range(2):
         _assert_valid_midi(gen_dir / f"sample_{idx:03d}.mid")
 
-    # 6) Composer-conditioned generation with Classifier-Free Guidance (CFG) past max_seq_len.
+    # 6) Composer-conditioned generation with CFG + --auto-ending past max_seq_len.
     chopin_out = gen_dir / "chopin_cfg.mid"
     cfg_proc = _run_cli(
         "scripts/generate.py",
         "--checkpoint",
-        str(best_inf_ckpt),
+        str(section_inf_ckpt),
         "--output",
         str(chopin_out),
         "--max-new-tokens",
         "40",
-        "--no-eos",
+        "--min-new-tokens",
+        "10",
         "--style",
         "chopin",
+        "--auto-ending",
+        "--target-ending-ratio",
+        "0.75",
         "--cfg-scale",
         "1.8",
         "--temperature",
@@ -307,23 +387,30 @@ def test_v2_cli_pipeline_tokenize_train_resume_export_generate_evaluate(tmp_path
         "cpu",
     )
     assert "style=COMPOSER_CHOPIN" in cfg_proc.stdout
+    assert "AUTO_ARC->ENDING@0.75" in cfg_proc.stdout
     assert "cfg_scale=1.8" in cfg_proc.stdout
     _assert_valid_midi(chopin_out)
 
-    # 7) Prompt-MIDI continuation with style + CFG.
+    # 7) Prompt-MIDI continuation with style + section + --auto-ending + CFG,
+    #    plus backward-compatible generation from legacy 300-vocab checkpoint.
     motif_path = tmp_path / "motif.mid"
     _write_piano_midi(motif_path, (60, 64, 67, 72))
     cont_out = tmp_path / "continuation_liszt.mid"
     _run_cli(
         "scripts/generate.py",
         "--checkpoint",
-        str(best_inf_ckpt),
+        str(section_inf_ckpt),
         "--prompt-midi",
         str(motif_path),
         "--prompt-max-tokens",
         "8",
         "--style",
         "liszt",
+        "--section",
+        "opening",
+        "--auto-ending",
+        "--target-ending-ratio",
+        "0.75",
         "--cfg-scale",
         "1.5",
         "--output",
@@ -339,19 +426,43 @@ def test_v2_cli_pipeline_tokenize_train_resume_export_generate_evaluate(tmp_path
     )
     _assert_valid_midi(cont_out, require_notes=True)
 
-    # 8) Verify greedy generation CLI with KV cache vs --no-cache under CFG across
-    #    a sliding-window reset (max_new_tokens=40 > context_length=32).
+    legacy_out = tmp_path / "legacy_300.mid"
+    _run_cli(
+        "scripts/generate.py",
+        "--checkpoint",
+        str(exported_ckpt),
+        "--output",
+        str(legacy_out),
+        "--style",
+        "chopin",
+        "--cfg-scale",
+        "1.4",
+        "--max-new-tokens",
+        "12",
+        "--no-eos",
+        "--seed",
+        "7",
+        "--device",
+        "cpu",
+    )
+    _assert_valid_midi(legacy_out)
+
+    # 8) Verify greedy generation CLI with KV cache vs --no-cache under CFG + section prefixing
+    #    + --auto-ending across both section transitions and a sliding-window reset.
     cached_mid = tmp_path / "greedy_cfg_cached.mid"
     uncached_mid = tmp_path / "greedy_cfg_uncached.mid"
     for out_path, extra in ((cached_mid, ()), (uncached_mid, ("--no-cache",))):
         _run_cli(
             "scripts/generate.py",
             "--checkpoint",
-            str(exported_ckpt),
+            str(section_inf_ckpt),
             "--output",
             str(out_path),
             "--style",
             "chopin",
+            "--auto-ending",
+            "--target-ending-ratio",
+            "0.75",
             "--cfg-scale",
             "1.75",
             "--max-new-tokens",
