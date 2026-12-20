@@ -939,3 +939,100 @@ def test_long_context_rope_extension_and_length_tokens_e2e(tmp_path: Path) -> No
     )
     assert bad_proc.returncode != 0
     assert "LENGTH_*" in bad_proc.stderr
+
+    # 6) Warm-start 305 (LENGTH_*) -> 325 (LENGTH_* + ELAPSED_*) and verify
+    #    prefix-only decaying CFG (--cfg-max-tokens) + live ELAPSED_* KV-cache parity.
+    stage3_dir = tmp_path / "ckpt_stage3_clock"
+    stage3_proc = _run_cli(
+        "scripts/train.py",
+        "--token-dir",
+        str(token_dir),
+        "--output-dir",
+        str(stage3_dir),
+        "--init-from",
+        str(stage2_inf),
+        "--context-length",
+        "128",
+        "--no-section-tokens",
+        "--no-countdown-tokens",
+        "--use-length-tokens",
+        "--use-elapsed-tokens",
+        "--elapsed-dropout-prob",
+        "0.0",
+        "--piece-sampling",
+        "balanced",
+        "--random-crop",
+        "--batch-size",
+        "2",
+        "--grad-accum-steps",
+        "1",
+        "--max-steps",
+        "2",
+        "--warmup-steps",
+        "1",
+        "--eval-interval",
+        "2",
+        "--save-interval",
+        "2",
+        "--log-interval",
+        "1",
+        "--num-workers",
+        "0",
+        "--precision",
+        "fp32",
+        "--device",
+        "cpu",
+    )
+    assert "vocab_ext=305->325" in stage3_proc.stdout
+    stage3_inf = stage3_dir / "best_inference.pt"
+    assert stage3_inf.is_file()
+    s3_payload = torch.load(stage3_inf, map_location="cpu", weights_only=False)
+    assert s3_payload["model_config"]["vocab_size"] == 325
+    assert s3_payload["tokenizer_config"]["include_length_tokens"] is True
+    assert s3_payload["tokenizer_config"]["include_elapsed_tokens"] is True
+
+    # Seed a ~29.5s prompt so generation quickly crosses the 30s ELAPSED_30S mark.
+    long_prompt_path = tmp_path / "prompt_29s.mid"
+    long_midi = mido.MidiFile(ticks_per_beat=500)
+    long_track = mido.MidiTrack()
+    long_midi.tracks.append(long_track)
+    long_track.append(mido.MetaMessage("set_tempo", tempo=500_000, time=0))
+    long_track.append(mido.Message("note_on", note=60, velocity=80, time=0))
+    long_track.append(mido.Message("note_off", note=60, velocity=0, time=500))
+    long_track.append(mido.Message("note_on", note=64, velocity=80, time=29_000))
+    long_track.append(mido.Message("note_off", note=64, velocity=0, time=200))
+    long_track.append(mido.MetaMessage("end_of_track", time=0))
+    long_midi.save(str(long_prompt_path))
+
+    cfg_cached_mid = tmp_path / "clock_cfg_cached.mid"
+    cfg_uncached_mid = tmp_path / "clock_cfg_uncached.mid"
+    for out_path, extra in ((cfg_cached_mid, ()), (cfg_uncached_mid, ("--no-cache",))):
+        clock_proc = _run_cli(
+            "scripts/generate.py",
+            "--checkpoint",
+            str(stage3_inf),
+            "--prompt-midi",
+            str(long_prompt_path),
+            "--output",
+            str(out_path),
+            "--style",
+            "chopin",
+            "--length",
+            "medium",
+            "--cfg-scale",
+            "1.4",
+            "--cfg-max-tokens",
+            "12",
+            "--max-new-tokens",
+            "48",
+            "--no-eos",
+            "--temperature",
+            "0.0",
+            "--device",
+            "cpu",
+            *extra,
+        )
+        assert "length=LENGTH_MEDIUM+elapsed" in clock_proc.stdout
+        assert "cfg_scale=1.4->1.0@12" in clock_proc.stdout
+        _assert_valid_midi(out_path)
+    assert cfg_cached_mid.read_bytes() == cfg_uncached_mid.read_bytes()

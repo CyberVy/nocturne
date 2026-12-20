@@ -48,6 +48,7 @@ class GenerationConfig:
     target_ending_ratio: float = 0.80
     target_duration_sec: float | None = None
     cfg_scale: float = 1.0
+    cfg_max_tokens: int | None = None
     use_cache: bool = True
     seed: int | None = None
     allow_eos: bool = True
@@ -89,6 +90,10 @@ class GenerationConfig:
             )
         if not math.isfinite(self.cfg_scale) or self.cfg_scale < 1.0:
             raise ValueError(f"cfg_scale must be finite and >= 1.0, got {self.cfg_scale}")
+        if self.cfg_max_tokens is not None and self.cfg_max_tokens < 1:
+            raise ValueError(
+                f"cfg_max_tokens must be >= 1 when set, got {self.cfg_max_tokens}"
+            )
         if self.eos_token_id < 0:
             raise ValueError(f"eos_token_id must be >= 0, got {self.eos_token_id}")
         if self.pad_token_id < 0:
@@ -592,6 +597,11 @@ def generate_tokens(
         active_tokenizer.length_offset + active_tokenizer.config.num_lengths > vocab_size
     ):
         raise ValueError(f"Tokenizer length tokens exceed model vocab_size ({vocab_size})")
+    has_elapsed = active_tokenizer.has_elapsed_tokens
+    if has_elapsed and (
+        active_tokenizer.elapsed_offset + active_tokenizer.config.num_elapsed > vocab_size
+    ):
+        raise ValueError(f"Tokenizer elapsed tokens exceed model vocab_size ({vocab_size})")
     if not has_sections and (
         cfg.section is not None or cfg.auto_ending or cfg.target_duration_sec is not None
     ):
@@ -643,7 +653,9 @@ def generate_tokens(
     ts_end = active_tokenizer.pedal_off_id
     step_ms = active_tokenizer.config.time_step_ms
     needs_ts_tracking = (
-        cfg.max_consecutive_time_shifts is not None or cfg.target_duration_sec is not None
+        cfg.max_consecutive_time_shifts is not None
+        or cfg.target_duration_sec is not None
+        or has_elapsed
     )
     if needs_ts_tracking and ts_end > vocab_size:
         raise ValueError(
@@ -657,7 +669,7 @@ def generate_tokens(
     )
     elapsed_ms: torch.Tensor | None = (
         _compute_elapsed_ms(sequences, ts_start, ts_end, step_ms)
-        if cfg.target_duration_sec is not None
+        if (cfg.target_duration_sec is not None or has_elapsed)
         else None
     )
     target_duration_ms = (
@@ -690,6 +702,13 @@ def generate_tokens(
                 active_tokenizer.length_offset + active_tokenizer.config.num_lengths,
             )
         )
+    if has_elapsed:
+        forbidden_ids.extend(
+            range(
+                active_tokenizer.elapsed_offset,
+                active_tokenizer.elapsed_offset + active_tokenizer.config.num_elapsed,
+            )
+        )
     base_forbidden = tuple(dict.fromkeys(forbidden_ids))
     forbidden_with_eos = (*base_forbidden, cfg.eos_token_id)
 
@@ -699,10 +718,11 @@ def generate_tokens(
         generator.manual_seed(cfg.seed)
 
     has_live_countdown = has_countdowns and target_duration_ms is not None
+    has_live_elapsed = has_elapsed
     batch_size = sequences.size(0)
-    if has_live_countdown and batch_size > 1:
-        # Each sample crosses 30s/15s/5s remaining at its own step, so run rows independently
-        # to keep exact inline countdown positions and KV caches without ragged padding.
+    if (has_live_countdown or has_live_elapsed) and batch_size > 1:
+        # Each sample crosses inline time cues at its own step, so run rows independently
+        # to keep exact cue positions and KV caches without ragged padding.
         results: list[list[int]] = []
         for row_idx in range(batch_size):
             row_out = _generate_batch_sequences(
@@ -728,7 +748,8 @@ def generate_tokens(
                     elapsed_ms[row_idx : row_idx + 1] if elapsed_ms is not None else None
                 ),
                 target_duration_ms=target_duration_ms,
-                has_live_countdown=True,
+                has_live_countdown=has_live_countdown,
+                has_live_elapsed=has_live_elapsed,
                 base_forbidden=base_forbidden,
                 forbidden_with_eos=forbidden_with_eos,
                 generator=generator,
@@ -756,6 +777,7 @@ def generate_tokens(
         elapsed_ms=elapsed_ms,
         target_duration_ms=target_duration_ms,
         has_live_countdown=has_live_countdown,
+        has_live_elapsed=has_live_elapsed,
         base_forbidden=base_forbidden,
         forbidden_with_eos=forbidden_with_eos,
         generator=generator,
@@ -783,6 +805,7 @@ def _generate_batch_sequences(
     elapsed_ms: torch.Tensor | None,
     target_duration_ms: float | None,
     has_live_countdown: bool,
+    has_live_elapsed: bool,
     base_forbidden: tuple[int, ...],
     forbidden_with_eos: tuple[int, ...],
     generator: torch.Generator | None,
@@ -811,6 +834,19 @@ def _generate_batch_sequences(
         ):
             next_cd_idx += 1
 
+    elapsed_schedule = active_tokenizer.elapsed_schedule_ms if has_live_elapsed else ()
+    next_el_idx = len(elapsed_schedule)
+    if has_live_elapsed and elapsed_schedule:
+        assert batch_size == 1 and elapsed_ms is not None
+        initial_elapsed_val = float(elapsed_ms[0].item())
+        next_el_idx = 0
+        while (
+            next_el_idx < len(elapsed_schedule)
+            and initial_elapsed_val >= elapsed_schedule[next_el_idx][1]
+        ):
+            next_el_idx += 1
+
+    active_cfg = use_cfg
     kv_cache: KVCache | None = None
     cached_seq_len = 0
 
@@ -818,6 +854,11 @@ def _generate_batch_sequences(
     model.eval()
     try:
         for step in range(cfg.max_new_tokens):
+            if active_cfg and cfg.cfg_max_tokens is not None and step >= cfg.cfg_max_tokens:
+                active_cfg = False
+                if kv_cache is not None:
+                    kv_cache = [(k[:batch_size], v[:batch_size]) for k, v in kv_cache]
+
             if has_live_countdown and not bool(finished[0].item()):
                 assert target_duration_ms is not None and elapsed_ms is not None
                 remaining_ms = target_duration_ms - float(elapsed_ms[0].item())
@@ -831,6 +872,20 @@ def _generate_batch_sequences(
                     )
                     sequences = torch.cat([sequences, cd_col], dim=1)
                     next_cd_idx += 1
+
+            if has_live_elapsed and not bool(finished[0].item()):
+                assert elapsed_ms is not None
+                cur_elapsed_val = float(elapsed_ms[0].item())
+                while (
+                    next_el_idx < len(elapsed_schedule)
+                    and cur_elapsed_val >= elapsed_schedule[next_el_idx][1]
+                ):
+                    el_token_id = elapsed_schedule[next_el_idx][0]
+                    el_col = torch.full(
+                        (1, 1), el_token_id, dtype=torch.long, device=resolved_device
+                    )
+                    sequences = torch.cat([sequences, el_col], dim=1)
+                    next_el_idx += 1
 
             if has_sections and effective_auto_ending:
                 assert section_token_id is not None and current_section_ids is not None
@@ -882,24 +937,33 @@ def _generate_batch_sequences(
             if cfg.use_cache:
                 if kv_cache is None:
                     context = _build_context_window(sequences, tail_start, prefix_len)
-                    model_input = _build_cfg_batch(context, style_uncond_id) if use_cfg else context
+                    model_input = (
+                        _build_cfg_batch(context, style_uncond_id) if active_cfg else context
+                    )
                     logits, _, kv_cache = model(model_input, use_cache=True)
                 else:
                     new_tokens = sequences[:, cached_seq_len:]
                     model_input = (
-                        torch.cat([new_tokens, new_tokens], dim=0) if use_cfg else new_tokens
+                        torch.cat([new_tokens, new_tokens], dim=0) if active_cfg else new_tokens
                     )
                     logits, _, kv_cache = model(model_input, kv_cache=kv_cache, use_cache=True)
                 cached_seq_len = sequences.size(1)
             else:
                 context = _build_context_window(sequences, tail_start, prefix_len)
-                model_input = _build_cfg_batch(context, style_uncond_id) if use_cfg else context
+                model_input = (
+                    _build_cfg_batch(context, style_uncond_id) if active_cfg else context
+                )
                 logits, _ = model(model_input)
 
             last_logits = logits[:, -1, :]
-            if use_cfg:
+            if active_cfg:
+                step_cfg_scale = (
+                    1.0 + (cfg.cfg_scale - 1.0) * (1.0 - step / float(cfg.cfg_max_tokens))
+                    if cfg.cfg_max_tokens is not None
+                    else cfg.cfg_scale
+                )
                 cond_logits, uncond_logits = last_logits.float().chunk(2, dim=0)
-                next_logits = uncond_logits + cfg.cfg_scale * (cond_logits - uncond_logits)
+                next_logits = uncond_logits + step_cfg_scale * (cond_logits - uncond_logits)
             else:
                 next_logits = last_logits
 

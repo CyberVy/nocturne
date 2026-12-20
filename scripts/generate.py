@@ -174,6 +174,16 @@ def main(argv: list[str] | None = None) -> int:
         help="Classifier-Free Guidance scale (>= 1.0; 1.0 disables CFG; default: 1.0).",
     )
     parser.add_argument(
+        "--cfg-max-tokens",
+        type=int,
+        default=None,
+        help=(
+            "Optional number of initial generated steps over which --cfg-scale linearly "
+            "decays to 1.0 (dropping the uncond branch thereafter to avoid long-sequence "
+            "CFG repetition loops and speed up decoding)."
+        ),
+    )
+    parser.add_argument(
         "--no-cache",
         action="store_true",
         help="Disable incremental KV cache (full-window forward pass; for debugging/benchmarking).",
@@ -234,6 +244,7 @@ def main(argv: list[str] | None = None) -> int:
         target_ending_ratio=args.target_ending_ratio,
         target_duration_sec=args.target_duration_sec,
         cfg_scale=args.cfg_scale,
+        cfg_max_tokens=args.cfg_max_tokens,
         use_cache=not args.no_cache,
         seed=args.seed,
         allow_eos=not args.no_eos,
@@ -262,6 +273,14 @@ def main(argv: list[str] | None = None) -> int:
     if tokenizer.has_length_tokens:
         len_name = tokenizer.length_to_name(config.length)
         section_desc += f", length={len_name}"
+    if tokenizer.has_elapsed_tokens:
+        section_desc += "+elapsed"
+
+    cfg_desc = (
+        f"cfg_scale={config.cfg_scale}->{1.0}@{config.cfg_max_tokens}"
+        if (config.cfg_scale > 1.0 and config.cfg_max_tokens is not None)
+        else f"cfg_scale={config.cfg_scale}"
+    )
 
     prompt_len = (len(prompt_tokens) + prefix_len) if prompt_tokens is not None else prefix_len + 1
     prompt_desc = (
@@ -271,7 +290,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     print(
         f"Generating {args.num_samples} sample(s) on {device} | {prompt_desc} | "
-        f"style={resolved_style}{section_desc}, cfg_scale={config.cfg_scale}, "
+        f"style={resolved_style}{section_desc}, {cfg_desc}, "
         f"max_new_tokens={config.max_new_tokens}, temp={config.temperature}, "
         f"top_k={config.top_k}, top_p={config.top_p}, "
         f"rep_penalty={config.repetition_penalty}, max_ts={config.max_consecutive_time_shifts}, "
@@ -295,9 +314,15 @@ def main(argv: list[str] | None = None) -> int:
         stop_reason = "EOS" if (tokens and tokens[-1] == tokenizer.eos_id) else "cutoff"
         dur_sec = compute_sequence_duration_sec(tokens, tokenizer)
         cd_count = sum(1 for tok in tokens if tokenizer.is_countdown_token(tok))
-        cd_desc = f", cd={cd_count}" if cd_count > 0 else ""
+        el_count = sum(1 for tok in tokens if tokenizer.is_elapsed_token(tok))
+        cue_parts: list[str] = []
+        if cd_count > 0:
+            cue_parts.append(f"cd={cd_count}")
+        if el_count > 0:
+            cue_parts.append(f"el={el_count}")
+        cue_desc = f", {', '.join(cue_parts)}" if cue_parts else ""
         print(
-            f"  [{idx + 1}/{len(sequences)}] {len(tokens)} tokens, {dur_sec:.1f}s{cd_desc} "
+            f"  [{idx + 1}/{len(sequences)}] {len(tokens)} tokens, {dur_sec:.1f}s{cue_desc} "
             f"({stop_reason}) -> {saved_path}",
             flush=True,
         )
