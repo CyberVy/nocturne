@@ -5,8 +5,9 @@ checkpoint, encodes optional MIDI prompts, runs autoregressive sampling
 (composer/style and musical-form section prefix conditioning, automatic
 ending-phase transition, batched Classifier-Free Guidance, incremental KV
 caching with prefix-preserving sliding-window resets, repetition penalty,
-consecutive time-shift capping, temperature, top-k, top-p, control-token
-masking, and EOS early stopping), and returns token sequences ready for MIDI decoding.
+sequence-level DRY anti-loop penalty, consecutive time-shift capping,
+temperature, top-k, top-p, control-token masking, and EOS early stopping),
+and returns token sequences ready for MIDI decoding.
 """
 
 from __future__ import annotations
@@ -28,6 +29,8 @@ from nocturne.tokenizer import (
     TokenizerConfig,
 )
 
+_DRY_MAX_PENALTY = 1e6
+
 
 @dataclass(frozen=True)
 class GenerationConfig:
@@ -40,6 +43,10 @@ class GenerationConfig:
     top_p: float | None = None
     repetition_penalty: float = 1.0
     repetition_window: int = 64
+    dry_multiplier: float = 0.0
+    dry_base: float = 1.75
+    dry_allowed_length: int = 8
+    dry_penalty_last_n: int = 2048
     max_consecutive_time_shifts: int | None = None
     style: str = "uncond"
     section: str | None = None
@@ -72,6 +79,16 @@ class GenerationConfig:
             )
         if self.repetition_window < 1:
             raise ValueError(f"repetition_window must be >= 1, got {self.repetition_window}")
+        if not math.isfinite(self.dry_multiplier) or self.dry_multiplier < 0.0:
+            raise ValueError(
+                f"dry_multiplier must be finite and >= 0.0, got {self.dry_multiplier}"
+            )
+        if not math.isfinite(self.dry_base) or self.dry_base < 1.0:
+            raise ValueError(f"dry_base must be finite and >= 1.0, got {self.dry_base}")
+        if self.dry_allowed_length < 1:
+            raise ValueError(f"dry_allowed_length must be >= 1, got {self.dry_allowed_length}")
+        if self.dry_penalty_last_n < 1:
+            raise ValueError(f"dry_penalty_last_n must be >= 1, got {self.dry_penalty_last_n}")
         if self.max_consecutive_time_shifts is not None and self.max_consecutive_time_shifts < 1:
             raise ValueError(
                 "max_consecutive_time_shifts must be >= 1 when set, "
@@ -216,6 +233,133 @@ def apply_repetition_penalty(
         penalized[row_idx, unique_tokens] = torch.where(
             scores > 0, scores / penalty, scores * penalty
         )
+    return penalized
+
+
+def _dry_suffix_match_lengths(
+    seq: list[int],
+    allowed_length: int,
+    max_scan_len: int,
+) -> dict[int, int]:
+    """Map each candidate next token to its longest repeated suffix match >= allowed_length."""
+    n = len(seq)
+    if n <= allowed_length:
+        return {}
+    last_tok = seq[-1]
+    prev_tok = seq[-2] if allowed_length >= 2 else None
+    cand_max: dict[int, int] = {}
+    pos = allowed_length - 1
+    end = n - 1
+    while True:
+        try:
+            idx = seq.index(last_tok, pos, end)
+        except ValueError:
+            break
+        pos = idx + 1
+        if prev_tok is not None and seq[idx - 1] != prev_tok:
+            continue
+        match_len = 1
+        limit = min(idx + 1, max_scan_len)
+        while match_len < limit and seq[idx - match_len] == seq[n - 1 - match_len]:
+            match_len += 1
+        if match_len >= allowed_length:
+            cand = seq[idx + 1]
+            if match_len > cand_max.get(cand, 0):
+                cand_max[cand] = match_len
+    return cand_max
+
+
+def apply_dry_penalty(
+    logits: torch.Tensor,
+    recent_tokens: torch.Tensor,
+    *,
+    multiplier: float,
+    base: float = 1.75,
+    allowed_length: int = 8,
+    note_on_range: tuple[int, int] | None = None,
+    exempt_token_ids: Sequence[int] = (),
+) -> torch.Tensor:
+    """Apply sequence-level DRY (Don't Repeat Yourself) anti-loop penalty to logits.
+
+    For every candidate token ``c`` whose emission would extend an earlier repeated
+    suffix of length ``match_len >= allowed_length`` within ``recent_tokens``:
+
+        ``logits[c] -= multiplier * (base ** (match_len - allowed_length))``
+
+    When ``note_on_range=(start, end)`` is provided, checks both the raw token stream
+    and the filtered ``NOTE_ON`` pitch subsequence (keeping the longest match per
+    candidate token) so pitch loops with velocity/duration/timing jitter are caught.
+    Tokens in ``exempt_token_ids`` (such as EOS and PAD) are never penalized.
+    """
+    if not math.isfinite(multiplier) or multiplier < 0.0:
+        raise ValueError(f"dry_multiplier must be finite and >= 0.0, got {multiplier}")
+    if not math.isfinite(base) or base < 1.0:
+        raise ValueError(f"dry_base must be finite and >= 1.0, got {base}")
+    if allowed_length < 1:
+        raise ValueError(f"dry_allowed_length must be >= 1, got {allowed_length}")
+    if multiplier == 0.0 or recent_tokens.numel() == 0:
+        return logits
+
+    is_1d = logits.ndim == 1 and recent_tokens.ndim == 1
+    if not is_1d and (
+        logits.ndim != 2 or recent_tokens.ndim != 2 or logits.size(0) != recent_tokens.size(0)
+    ):
+        raise ValueError(
+            "Expected matching 1D or 2D (batch, ...) tensors, got "
+            f"logits={tuple(logits.shape)} and recent_tokens={tuple(recent_tokens.shape)}"
+        )
+
+    penalty_cap = max(_DRY_MAX_PENALTY, multiplier)
+    if base == 1.0 or multiplier >= penalty_cap:
+        max_scan_len = allowed_length
+    else:
+        max_scan_len = allowed_length + math.ceil(math.log(penalty_cap / multiplier, base))
+
+    vocab_size = logits.size(-1)
+    exempt_set = set(exempt_token_ids)
+    rows: list[list[int]] = [recent_tokens.tolist()] if is_1d else recent_tokens.tolist()
+
+    row_penalties: list[dict[int, float]] = []
+    any_penalty = False
+    for row in rows:
+        matches = _dry_suffix_match_lengths(row, allowed_length, max_scan_len)
+        if note_on_range is not None:
+            note_start, note_end = note_on_range
+            pitches = [tok for tok in row if note_start <= tok < note_end]
+            pitch_matches = _dry_suffix_match_lengths(pitches, allowed_length, max_scan_len)
+            for cand, match_len in pitch_matches.items():
+                if match_len > matches.get(cand, 0):
+                    matches[cand] = match_len
+
+        penalties: dict[int, float] = {}
+        for cand, match_len in matches.items():
+            if cand in exempt_set or not (0 <= cand < vocab_size):
+                continue
+            penalties[cand] = min(
+                penalty_cap, multiplier * (base ** (match_len - allowed_length))
+            )
+        if penalties:
+            any_penalty = True
+        row_penalties.append(penalties)
+
+    if not any_penalty:
+        return logits
+
+    penalized = logits.to(dtype=torch.float32).clone()
+    if is_1d:
+        indices = torch.tensor(list(row_penalties[0].keys()), dtype=torch.long, device=logits.device)
+        deltas = torch.tensor(
+            list(row_penalties[0].values()), dtype=torch.float32, device=logits.device
+        )
+        penalized[indices] -= deltas
+        return penalized
+
+    for row_idx, penalties in enumerate(row_penalties):
+        if not penalties:
+            continue
+        indices = torch.tensor(list(penalties.keys()), dtype=torch.long, device=logits.device)
+        deltas = torch.tensor(list(penalties.values()), dtype=torch.float32, device=logits.device)
+        penalized[row_idx, indices] -= deltas
     return penalized
 
 
@@ -597,11 +741,6 @@ def generate_tokens(
         active_tokenizer.length_offset + active_tokenizer.config.num_lengths > vocab_size
     ):
         raise ValueError(f"Tokenizer length tokens exceed model vocab_size ({vocab_size})")
-    has_elapsed = active_tokenizer.has_elapsed_tokens
-    if has_elapsed and (
-        active_tokenizer.elapsed_offset + active_tokenizer.config.num_elapsed > vocab_size
-    ):
-        raise ValueError(f"Tokenizer elapsed tokens exceed model vocab_size ({vocab_size})")
     if not has_sections and (
         cfg.section is not None or cfg.auto_ending or cfg.target_duration_sec is not None
     ):
@@ -653,9 +792,7 @@ def generate_tokens(
     ts_end = active_tokenizer.pedal_off_id
     step_ms = active_tokenizer.config.time_step_ms
     needs_ts_tracking = (
-        cfg.max_consecutive_time_shifts is not None
-        or cfg.target_duration_sec is not None
-        or has_elapsed
+        cfg.max_consecutive_time_shifts is not None or cfg.target_duration_sec is not None
     )
     if needs_ts_tracking and ts_end > vocab_size:
         raise ValueError(
@@ -669,7 +806,7 @@ def generate_tokens(
     )
     elapsed_ms: torch.Tensor | None = (
         _compute_elapsed_ms(sequences, ts_start, ts_end, step_ms)
-        if (cfg.target_duration_sec is not None or has_elapsed)
+        if cfg.target_duration_sec is not None
         else None
     )
     target_duration_ms = (
@@ -702,13 +839,6 @@ def generate_tokens(
                 active_tokenizer.length_offset + active_tokenizer.config.num_lengths,
             )
         )
-    if has_elapsed:
-        forbidden_ids.extend(
-            range(
-                active_tokenizer.elapsed_offset,
-                active_tokenizer.elapsed_offset + active_tokenizer.config.num_elapsed,
-            )
-        )
     base_forbidden = tuple(dict.fromkeys(forbidden_ids))
     forbidden_with_eos = (*base_forbidden, cfg.eos_token_id)
 
@@ -718,11 +848,10 @@ def generate_tokens(
         generator.manual_seed(cfg.seed)
 
     has_live_countdown = has_countdowns and target_duration_ms is not None
-    has_live_elapsed = has_elapsed
     batch_size = sequences.size(0)
-    if (has_live_countdown or has_live_elapsed) and batch_size > 1:
-        # Each sample crosses inline time cues at its own step, so run rows independently
-        # to keep exact cue positions and KV caches without ragged padding.
+    if has_live_countdown and batch_size > 1:
+        # Each sample crosses 30s/15s/5s remaining at its own step, so run rows independently
+        # to keep exact inline countdown positions and KV caches without ragged padding.
         results: list[list[int]] = []
         for row_idx in range(batch_size):
             row_out = _generate_batch_sequences(
@@ -748,8 +877,7 @@ def generate_tokens(
                     elapsed_ms[row_idx : row_idx + 1] if elapsed_ms is not None else None
                 ),
                 target_duration_ms=target_duration_ms,
-                has_live_countdown=has_live_countdown,
-                has_live_elapsed=has_live_elapsed,
+                has_live_countdown=True,
                 base_forbidden=base_forbidden,
                 forbidden_with_eos=forbidden_with_eos,
                 generator=generator,
@@ -777,7 +905,6 @@ def generate_tokens(
         elapsed_ms=elapsed_ms,
         target_duration_ms=target_duration_ms,
         has_live_countdown=has_live_countdown,
-        has_live_elapsed=has_live_elapsed,
         base_forbidden=base_forbidden,
         forbidden_with_eos=forbidden_with_eos,
         generator=generator,
@@ -805,7 +932,6 @@ def _generate_batch_sequences(
     elapsed_ms: torch.Tensor | None,
     target_duration_ms: float | None,
     has_live_countdown: bool,
-    has_live_elapsed: bool,
     base_forbidden: tuple[int, ...],
     forbidden_with_eos: tuple[int, ...],
     generator: torch.Generator | None,
@@ -834,18 +960,6 @@ def _generate_batch_sequences(
         ):
             next_cd_idx += 1
 
-    elapsed_schedule = active_tokenizer.elapsed_schedule_ms if has_live_elapsed else ()
-    next_el_idx = len(elapsed_schedule)
-    if has_live_elapsed and elapsed_schedule:
-        assert batch_size == 1 and elapsed_ms is not None
-        initial_elapsed_val = float(elapsed_ms[0].item())
-        next_el_idx = 0
-        while (
-            next_el_idx < len(elapsed_schedule)
-            and initial_elapsed_val >= elapsed_schedule[next_el_idx][1]
-        ):
-            next_el_idx += 1
-
     active_cfg = use_cfg
     kv_cache: KVCache | None = None
     cached_seq_len = 0
@@ -872,20 +986,6 @@ def _generate_batch_sequences(
                     )
                     sequences = torch.cat([sequences, cd_col], dim=1)
                     next_cd_idx += 1
-
-            if has_live_elapsed and not bool(finished[0].item()):
-                assert elapsed_ms is not None
-                cur_elapsed_val = float(elapsed_ms[0].item())
-                while (
-                    next_el_idx < len(elapsed_schedule)
-                    and cur_elapsed_val >= elapsed_schedule[next_el_idx][1]
-                ):
-                    el_token_id = elapsed_schedule[next_el_idx][0]
-                    el_col = torch.full(
-                        (1, 1), el_token_id, dtype=torch.long, device=resolved_device
-                    )
-                    sequences = torch.cat([sequences, el_col], dim=1)
-                    next_el_idx += 1
 
             if has_sections and effective_auto_ending:
                 assert section_token_id is not None and current_section_ids is not None
@@ -970,6 +1070,23 @@ def _generate_batch_sequences(
             if cfg.repetition_penalty > 1.0:
                 recent = sequences[:, -cfg.repetition_window :]
                 next_logits = apply_repetition_penalty(next_logits, recent, cfg.repetition_penalty)
+
+            if cfg.dry_multiplier > 0.0:
+                dry_recent = sequences[:, -cfg.dry_penalty_last_n :]
+                note_on_range = (
+                    (active_tokenizer.note_on_offset, active_tokenizer.duration_offset)
+                    if active_tokenizer.duration_offset <= model.config.vocab_size
+                    else None
+                )
+                next_logits = apply_dry_penalty(
+                    next_logits,
+                    dry_recent,
+                    multiplier=cfg.dry_multiplier,
+                    base=cfg.dry_base,
+                    allowed_length=cfg.dry_allowed_length,
+                    note_on_range=note_on_range,
+                    exempt_token_ids=(cfg.eos_token_id, cfg.pad_token_id),
+                )
 
             if consecutive_ts is not None:
                 assert cfg.max_consecutive_time_shifts is not None

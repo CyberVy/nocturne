@@ -940,79 +940,14 @@ def test_long_context_rope_extension_and_length_tokens_e2e(tmp_path: Path) -> No
     assert bad_proc.returncode != 0
     assert "LENGTH_*" in bad_proc.stderr
 
-    # 6) Warm-start 305 (LENGTH_*) -> 325 (LENGTH_* + ELAPSED_*) and verify
-    #    prefix-only decaying CFG (--cfg-max-tokens) + live ELAPSED_* KV-cache parity.
-    stage3_dir = tmp_path / "ckpt_stage3_clock"
-    stage3_proc = _run_cli(
-        "scripts/train.py",
-        "--token-dir",
-        str(token_dir),
-        "--output-dir",
-        str(stage3_dir),
-        "--init-from",
-        str(stage2_inf),
-        "--context-length",
-        "128",
-        "--no-section-tokens",
-        "--no-countdown-tokens",
-        "--use-length-tokens",
-        "--use-elapsed-tokens",
-        "--elapsed-dropout-prob",
-        "0.0",
-        "--piece-sampling",
-        "balanced",
-        "--random-crop",
-        "--batch-size",
-        "2",
-        "--grad-accum-steps",
-        "1",
-        "--max-steps",
-        "2",
-        "--warmup-steps",
-        "1",
-        "--eval-interval",
-        "2",
-        "--save-interval",
-        "2",
-        "--log-interval",
-        "1",
-        "--num-workers",
-        "0",
-        "--precision",
-        "fp32",
-        "--device",
-        "cpu",
-    )
-    assert "vocab_ext=305->325" in stage3_proc.stdout
-    stage3_inf = stage3_dir / "best_inference.pt"
-    assert stage3_inf.is_file()
-    s3_payload = torch.load(stage3_inf, map_location="cpu", weights_only=False)
-    assert s3_payload["model_config"]["vocab_size"] == 325
-    assert s3_payload["tokenizer_config"]["include_length_tokens"] is True
-    assert s3_payload["tokenizer_config"]["include_elapsed_tokens"] is True
-
-    # Seed a ~29.5s prompt so generation quickly crosses the 30s ELAPSED_30S mark.
-    long_prompt_path = tmp_path / "prompt_29s.mid"
-    long_midi = mido.MidiFile(ticks_per_beat=500)
-    long_track = mido.MidiTrack()
-    long_midi.tracks.append(long_track)
-    long_track.append(mido.MetaMessage("set_tempo", tempo=500_000, time=0))
-    long_track.append(mido.Message("note_on", note=60, velocity=80, time=0))
-    long_track.append(mido.Message("note_off", note=60, velocity=0, time=500))
-    long_track.append(mido.Message("note_on", note=64, velocity=80, time=29_000))
-    long_track.append(mido.Message("note_off", note=64, velocity=0, time=200))
-    long_track.append(mido.MetaMessage("end_of_track", time=0))
-    long_midi.save(str(long_prompt_path))
-
-    cfg_cached_mid = tmp_path / "clock_cfg_cached.mid"
-    cfg_uncached_mid = tmp_path / "clock_cfg_uncached.mid"
+    # 6) Verify prefix-only decaying CFG (--cfg-max-tokens) KV-cache vs --no-cache parity.
+    cfg_cached_mid = tmp_path / "pcfg_cached.mid"
+    cfg_uncached_mid = tmp_path / "pcfg_uncached.mid"
     for out_path, extra in ((cfg_cached_mid, ()), (cfg_uncached_mid, ("--no-cache",))):
-        clock_proc = _run_cli(
+        pcfg_proc = _run_cli(
             "scripts/generate.py",
             "--checkpoint",
-            str(stage3_inf),
-            "--prompt-midi",
-            str(long_prompt_path),
+            str(stage2_inf),
             "--output",
             str(out_path),
             "--style",
@@ -1032,7 +967,255 @@ def test_long_context_rope_extension_and_length_tokens_e2e(tmp_path: Path) -> No
             "cpu",
             *extra,
         )
-        assert "length=LENGTH_MEDIUM+elapsed" in clock_proc.stdout
-        assert "cfg_scale=1.4->1.0@12" in clock_proc.stdout
+        assert "length=LENGTH_MEDIUM" in pcfg_proc.stdout
+        assert "cfg_scale=1.4->1.0@12" in pcfg_proc.stdout
         _assert_valid_midi(out_path)
     assert cfg_cached_mid.read_bytes() == cfg_uncached_mid.read_bytes()
+
+    # 7) Verify sequence-level DRY anti-loop CLI flags maintain exact KV-cache vs --no-cache
+    #    parity under prefix-only decaying CFG, and verify eval_suite.py forwards
+    #    --min-new-tokens and DRY overrides into metrics_report.json.
+    dry_cached_mid = tmp_path / "dry_cached.mid"
+    dry_uncached_mid = tmp_path / "dry_uncached.mid"
+    for out_path, extra in ((dry_cached_mid, ()), (dry_uncached_mid, ("--no-cache",))):
+        dry_proc = _run_cli(
+            "scripts/generate.py",
+            "--checkpoint",
+            str(stage2_inf),
+            "--output",
+            str(out_path),
+            "--style",
+            "chopin",
+            "--length",
+            "medium",
+            "--cfg-scale",
+            "1.4",
+            "--cfg-max-tokens",
+            "12",
+            "--max-new-tokens",
+            "48",
+            "--no-eos",
+            "--temperature",
+            "0.0",
+            "--dry-multiplier",
+            "1.2",
+            "--dry-base",
+            "1.75",
+            "--dry-allowed-length",
+            "4",
+            "--dry-penalty-last-n",
+            "64",
+            "--device",
+            "cpu",
+            *extra,
+        )
+        assert "dry=1.2@1.75^4/64" in dry_proc.stdout
+        _assert_valid_midi(out_path)
+    assert dry_cached_mid.read_bytes() == dry_uncached_mid.read_bytes()
+
+    suite_spec_path = tmp_path / "dry_suite_spec.json"
+    suite_spec_path.write_text(
+        json.dumps(
+            [
+                {
+                    "name": "chopin_medium_dry_test",
+                    "style": "chopin",
+                    "length": "medium",
+                    "cfg_scale": 1.3,
+                    "cfg_max_tokens": 8,
+                    "seed": 7,
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    suite_out_dir = tmp_path / "dry_suite_out"
+    _run_cli(
+        "scripts/eval_suite.py",
+        "--checkpoint",
+        str(stage2_inf),
+        "--output-dir",
+        str(suite_out_dir),
+        "--spec-json",
+        str(suite_spec_path),
+        "--max-new-tokens",
+        "24",
+        "--min-new-tokens",
+        "8",
+        "--dry-multiplier",
+        "0.8",
+        "--dry-base",
+        "1.75",
+        "--dry-allowed-length",
+        "6",
+        "--dry-penalty-last-n",
+        "64",
+    )
+    suite_report = json.loads((suite_out_dir / "metrics_report.json").read_text(encoding="utf-8"))
+    assert len(suite_report["files"]) == 1
+    gen_entry = suite_report["files"][0]["generation"]
+    assert gen_entry["min_new_tokens"] == 8
+    assert gen_entry["dry_multiplier"] == 0.8
+    assert gen_entry["dry_base"] == 1.75
+    assert gen_entry["dry_allowed_length"] == 6
+    assert gen_entry["dry_penalty_last_n"] == 64
+
+
+def test_dry_anti_loop_breaks_pitch_jitter_loop_cli(tmp_path: Path) -> None:
+    """Black-box CLI test proving DRY breaks both verbatim loops and pitch loops with
+    velocity/duration/timing jitter, while never penalizing EOS.
+    """
+    from nocturne.model import ModelConfig, PianoTransformer
+    from nocturne.tokenizer import PianoTokenizer, TokenizerConfig
+
+    tok_cfg = TokenizerConfig(include_section_tokens=False, include_countdown_tokens=False)
+    tokenizer = PianoTokenizer(tok_cfg)
+    model_cfg = ModelConfig(
+        vocab_size=tokenizer.vocab_size,
+        d_model=16,
+        n_heads=2,
+        n_layers=1,
+        d_ff=32,
+        max_seq_len=128,
+        dropout=0.0,
+    )
+    model = PianoTransformer(model_cfg)
+    with torch.no_grad():
+        for param in model.parameters():
+            param.zero_()
+        # Zeroed attention/FFN means ln_final(token_embedding(x)) @ token_embedding.T
+        # scores tokens purely by dim-0 weight: NOTE_ON_60 > NOTE_ON_64 > NOTE_ON_67.
+        model.ln_final.weight.fill_(1.0)
+        model.token_embedding.weight[:, 0] = 0.25
+        note60_id = tokenizer.name_to_token("NOTE_ON_60")
+        note64_id = tokenizer.name_to_token("NOTE_ON_64")
+        note67_id = tokenizer.name_to_token("NOTE_ON_67")
+        model.token_embedding.weight[note60_id, 0] = 2.0
+        model.token_embedding.weight[note64_id, 0] = 1.5
+        model.token_embedding.weight[note67_id, 0] = 1.2
+
+    ckpt_path = tmp_path / "looping_model.pt"
+    torch.save(
+        {
+            "model_config": model_cfg.to_dict(),
+            "tokenizer_config": tok_cfg.to_dict(),
+            "model_state_dict": model.state_dict(),
+        },
+        ckpt_path,
+    )
+
+    # Prompt with 2 cycles of pitches (60, 64, 67, 72) where EVERY note has distinct
+    # velocity/duration/onset-delta jitter so raw token matches are < 2, while pitch match is 4+.
+    jitter_prompt = tmp_path / "pitch_jitter_prompt.mid"
+    midi = mido.MidiFile(ticks_per_beat=500)
+    track = mido.MidiTrack()
+    midi.tracks.append(track)
+    track.append(mido.MetaMessage("set_tempo", tempo=500_000, time=0))
+    for cycle in range(2):
+        for step_idx, pitch in enumerate((60, 64, 67, 72)):
+            vel = 40 + cycle * 25 + step_idx * 5
+            gap = 30 + cycle * 40 + step_idx * 10
+            dur = 90 + cycle * 70 + step_idx * 20
+            track.append(mido.Message("note_on", note=pitch, velocity=vel, time=gap))
+            track.append(mido.Message("note_off", note=pitch, velocity=0, time=dur))
+    track.append(mido.MetaMessage("end_of_track", time=0))
+    midi.save(str(jitter_prompt))
+
+    no_dry_mid = tmp_path / "no_dry.mid"
+    with_dry_mid = tmp_path / "with_dry.mid"
+    with_dry_uncached_mid = tmp_path / "with_dry_uncached.mid"
+
+    _run_cli(
+        "scripts/generate.py",
+        "--checkpoint",
+        str(ckpt_path),
+        "--prompt-midi",
+        str(jitter_prompt),
+        "--output",
+        str(no_dry_mid),
+        "--max-new-tokens",
+        "16",
+        "--no-eos",
+        "--temperature",
+        "0.0",
+        "--device",
+        "cpu",
+    )
+    for out_path, extra in ((with_dry_mid, ()), (with_dry_uncached_mid, ("--no-cache",))):
+        _run_cli(
+            "scripts/generate.py",
+            "--checkpoint",
+            str(ckpt_path),
+            "--prompt-midi",
+            str(jitter_prompt),
+            "--output",
+            str(out_path),
+            "--max-new-tokens",
+            "16",
+            "--no-eos",
+            "--temperature",
+            "0.0",
+            "--dry-multiplier",
+            "5.0",
+            "--dry-base",
+            "1.75",
+            "--dry-allowed-length",
+            "4",
+            "--dry-penalty-last-n",
+            "128",
+            "--device",
+            "cpu",
+            *extra,
+        )
+
+    assert with_dry_mid.read_bytes() == with_dry_uncached_mid.read_bytes()
+
+    def _note_pitches(path: Path) -> list[int]:
+        parsed = mido.MidiFile(str(path))
+        return [msg.note for msg in parsed.tracks[0] if msg.type == "note_on" and msg.velocity > 0]
+
+    no_dry_new_pitches = _note_pitches(no_dry_mid)[8:]
+    with_dry_new_pitches = _note_pitches(with_dry_mid)[8:]
+    # Without DRY, greedy decoding stays locked on pitch 60 for all 16 new notes.
+    assert no_dry_new_pitches == [60] * 16
+    # With DRY, pitch-stream DRY catches the jittered (60,64,67,72) repeat immediately on step 0
+    # and breaks out of the pitch-60 loop into diverse pitches.
+    assert with_dry_new_pitches[0] != 60
+    assert len(set(with_dry_new_pitches)) >= 2
+
+    # Verify EOS is never penalized even when DRY is strong: if EOS is ranked above fallback
+    # notes, DRY penalizing the looping NOTE_ON_60 allows EOS to terminate cleanly.
+    with torch.no_grad():
+        model.token_embedding.weight[tokenizer.eos_id, 0] = 1.8
+    eos_ckpt = tmp_path / "looping_model_eos.pt"
+    torch.save(
+        {
+            "model_config": model_cfg.to_dict(),
+            "tokenizer_config": tok_cfg.to_dict(),
+            "model_state_dict": model.state_dict(),
+        },
+        eos_ckpt,
+    )
+    eos_out = tmp_path / "dry_eos.mid"
+    eos_proc = _run_cli(
+        "scripts/generate.py",
+        "--checkpoint",
+        str(eos_ckpt),
+        "--prompt-midi",
+        str(jitter_prompt),
+        "--output",
+        str(eos_out),
+        "--max-new-tokens",
+        "16",
+        "--temperature",
+        "0.0",
+        "--dry-multiplier",
+        "5.0",
+        "--dry-base",
+        "1.75",
+        "--dry-allowed-length",
+        "4",
+        "--device",
+        "cpu",
+    )
+    assert "(EOS)" in eos_proc.stdout

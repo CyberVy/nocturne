@@ -106,6 +106,33 @@ def main(argv: list[str] | None = None) -> int:
         help="Number of recent tokens inspected by --repetition-penalty (default: 64).",
     )
     parser.add_argument(
+        "--dry-multiplier",
+        type=float,
+        default=0.0,
+        help="Sequence-level DRY anti-loop multiplier (>= 0.0; 0.0 disables; default: 0.0).",
+    )
+    parser.add_argument(
+        "--dry-base",
+        type=float,
+        default=1.75,
+        help="Exponential base for DRY penalty growth (>= 1.0; default: 1.75).",
+    )
+    parser.add_argument(
+        "--dry-allowed-length",
+        type=int,
+        default=8,
+        help=(
+            "Allowed repeated suffix length (raw tokens or NOTE_ON pitches) before "
+            "DRY penalizes (default: 8)."
+        ),
+    )
+    parser.add_argument(
+        "--dry-penalty-last-n",
+        type=int,
+        default=2048,
+        help="Number of recent tokens inspected by DRY anti-loop sampling (default: 2048).",
+    )
+    parser.add_argument(
         "--max-consecutive-time-shifts",
         type=int,
         default=None,
@@ -236,6 +263,10 @@ def main(argv: list[str] | None = None) -> int:
         top_p=args.top_p,
         repetition_penalty=args.repetition_penalty,
         repetition_window=args.repetition_window,
+        dry_multiplier=args.dry_multiplier,
+        dry_base=args.dry_base,
+        dry_allowed_length=args.dry_allowed_length,
+        dry_penalty_last_n=args.dry_penalty_last_n,
         max_consecutive_time_shifts=args.max_consecutive_time_shifts,
         style=args.style,
         section=args.section,
@@ -273,13 +304,18 @@ def main(argv: list[str] | None = None) -> int:
     if tokenizer.has_length_tokens:
         len_name = tokenizer.length_to_name(config.length)
         section_desc += f", length={len_name}"
-    if tokenizer.has_elapsed_tokens:
-        section_desc += "+elapsed"
 
     cfg_desc = (
         f"cfg_scale={config.cfg_scale}->{1.0}@{config.cfg_max_tokens}"
         if (config.cfg_scale > 1.0 and config.cfg_max_tokens is not None)
         else f"cfg_scale={config.cfg_scale}"
+    )
+
+    dry_desc = (
+        f", dry={config.dry_multiplier}@{config.dry_base}^{config.dry_allowed_length}"
+        f"/{config.dry_penalty_last_n}"
+        if config.dry_multiplier > 0.0
+        else ""
     )
 
     prompt_len = (len(prompt_tokens) + prefix_len) if prompt_tokens is not None else prefix_len + 1
@@ -293,7 +329,8 @@ def main(argv: list[str] | None = None) -> int:
         f"style={resolved_style}{section_desc}, {cfg_desc}, "
         f"max_new_tokens={config.max_new_tokens}, temp={config.temperature}, "
         f"top_k={config.top_k}, top_p={config.top_p}, "
-        f"rep_penalty={config.repetition_penalty}, max_ts={config.max_consecutive_time_shifts}, "
+        f"rep_penalty={config.repetition_penalty}{dry_desc}, "
+        f"max_ts={config.max_consecutive_time_shifts}, "
         f"use_cache={config.use_cache}, seed={config.seed}",
         flush=True,
     )
@@ -314,15 +351,9 @@ def main(argv: list[str] | None = None) -> int:
         stop_reason = "EOS" if (tokens and tokens[-1] == tokenizer.eos_id) else "cutoff"
         dur_sec = compute_sequence_duration_sec(tokens, tokenizer)
         cd_count = sum(1 for tok in tokens if tokenizer.is_countdown_token(tok))
-        el_count = sum(1 for tok in tokens if tokenizer.is_elapsed_token(tok))
-        cue_parts: list[str] = []
-        if cd_count > 0:
-            cue_parts.append(f"cd={cd_count}")
-        if el_count > 0:
-            cue_parts.append(f"el={el_count}")
-        cue_desc = f", {', '.join(cue_parts)}" if cue_parts else ""
+        cd_desc = f", cd={cd_count}" if cd_count > 0 else ""
         print(
-            f"  [{idx + 1}/{len(sequences)}] {len(tokens)} tokens, {dur_sec:.1f}s{cue_desc} "
+            f"  [{idx + 1}/{len(sequences)}] {len(tokens)} tokens, {dur_sec:.1f}s{cd_desc} "
             f"({stop_reason}) -> {saved_path}",
             flush=True,
         )

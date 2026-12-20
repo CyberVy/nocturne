@@ -105,15 +105,6 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
-        "--elapsed-dropout-prob",
-        type=float,
-        default=0.10,
-        help=(
-            "Train-only probability of omitting inline ELAPSED_* clock tokens "
-            "(default: 0.10)."
-        ),
-    )
-    parser.add_argument(
         "--no-section-tokens",
         action="store_true",
         help="Disable SECTION_* musical-form prefix tokens (legacy 300-token v2 layout).",
@@ -129,14 +120,6 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Enable static global LENGTH_* piece-duration bucket prefix tokens "
             "(UNSPEC, SHORT <3m, MEDIUM 3-6m, LONG 6-10m, EPIC >=10m)."
-        ),
-    )
-    parser.add_argument(
-        "--use-elapsed-tokens",
-        action="store_true",
-        help=(
-            "Enable forward inline ELAPSED_30S..ELAPSED_600S musical clock tokens "
-            "(every 30s from piece start, masked from loss)."
         ),
     )
     parser.add_argument(
@@ -250,7 +233,6 @@ def main(argv: list[str] | None = None) -> int:
     use_section_tokens = not args.no_section_tokens
     use_countdown_tokens = use_section_tokens and (not args.no_countdown_tokens)
     use_length_tokens = bool(args.use_length_tokens)
-    use_elapsed_tokens = bool(args.use_elapsed_tokens)
     train_config = TrainConfig(
         token_dir=str(args.token_dir),
         output_dir=str(args.output_dir),
@@ -264,7 +246,6 @@ def main(argv: list[str] | None = None) -> int:
         section_dropout_prob=args.section_dropout_prob,
         countdown_dropout_prob=args.countdown_dropout_prob,
         length_dropout_prob=args.length_dropout_prob,
-        elapsed_dropout_prob=args.elapsed_dropout_prob,
         gradient_checkpointing=args.gradient_checkpointing,
         random_crop=args.random_crop,
         bos_sample_prob=args.bos_sample_prob,
@@ -274,7 +255,6 @@ def main(argv: list[str] | None = None) -> int:
         use_section_tokens=use_section_tokens,
         use_countdown_tokens=use_countdown_tokens,
         use_length_tokens=use_length_tokens,
-        use_elapsed_tokens=use_elapsed_tokens,
         auto_resume=args.auto_resume,
         batch_size=args.batch_size,
         grad_accum_steps=args.grad_accum_steps,
@@ -321,7 +301,6 @@ def main(argv: list[str] | None = None) -> int:
                     include_section_tokens=use_section_tokens,
                     include_countdown_tokens=use_countdown_tokens,
                     include_length_tokens=use_length_tokens,
-                    include_elapsed_tokens=use_elapsed_tokens,
                 )
             )
             model_config = ModelConfig.from_preset(

@@ -21,9 +21,6 @@ Token layout (default config, vocab_size = 308; legacy 305 without countdowns, 3
     countdown/section/pedal when include_length_tokens=True):
     LENGTH_UNSPEC, LENGTH_SHORT (<3m), LENGTH_MEDIUM (3-6m), LENGTH_LONG (6-10m),
     LENGTH_EPIC (>=10m)
-  - Optional forward Elapsed musical clock tokens (20, appended after LENGTH_*
-    when include_elapsed_tokens=True):
-    ELAPSED_30S, ELAPSED_60S, ..., ELAPSED_600S (every 30s from piece start)
 """
 
 from __future__ import annotations
@@ -117,13 +114,6 @@ LENGTH_BUCKET_BOUNDS_MS: tuple[tuple[str, int], ...] = (
     ("LENGTH_MEDIUM", 360_000),
     ("LENGTH_LONG", 600_000),
 )
-ELAPSED_STEP_MS = 30_000
-ELAPSED_NUM_BUCKETS = 20
-ELAPSED_THRESHOLDS_MS: tuple[tuple[str, int], ...] = tuple(
-    (f"ELAPSED_{(idx + 1) * 30}S", (idx + 1) * ELAPSED_STEP_MS)
-    for idx in range(ELAPSED_NUM_BUCKETS)
-)
-ELAPSED_TOKEN_NAMES: tuple[str, ...] = tuple(name for name, _ in ELAPSED_THRESHOLDS_MS)
 _LENGTH_ALIAS_TO_NAME: dict[str, str] = {name.lower(): name for name in LENGTH_TOKEN_NAMES}
 _LENGTH_ALIAS_TO_NAME.update(
     {
@@ -284,7 +274,6 @@ class TokenizerConfig:
     include_section_tokens: bool = True
     include_countdown_tokens: bool = True
     include_length_tokens: bool = False
-    include_elapsed_tokens: bool = False
 
     def __post_init__(self) -> None:
         if self.version != TOKENIZER_VERSION:
@@ -343,10 +332,6 @@ class TokenizerConfig:
     def num_lengths(self) -> int:
         return len(LENGTH_TOKEN_NAMES) if self.include_length_tokens else 0
 
-    @property
-    def num_elapsed(self) -> int:
-        return len(ELAPSED_TOKEN_NAMES) if self.include_elapsed_tokens else 0
-
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
@@ -362,7 +347,6 @@ class TokenizerConfig:
         data.setdefault("include_section_tokens", False)
         data.setdefault("include_countdown_tokens", False)
         data.setdefault("include_length_tokens", False)
-        data.setdefault("include_elapsed_tokens", False)
         return cls(**data)
 
 
@@ -427,16 +411,7 @@ class PianoTokenizer:
             self.length_medium_id = None
             self.length_long_id = None
             self.length_epic_id = None
-        self.elapsed_offset = self.length_offset + self.config.num_lengths
-        self.has_elapsed_tokens = self.config.include_elapsed_tokens
-        if self.has_elapsed_tokens:
-            self.elapsed_schedule_ms: tuple[tuple[int, int], ...] = tuple(
-                (self.elapsed_offset + idx, thresh_ms)
-                for idx, (_, thresh_ms) in enumerate(ELAPSED_THRESHOLDS_MS)
-            )
-        else:
-            self.elapsed_schedule_ms = ()
-        self.vocab_size = self.elapsed_offset + self.config.num_elapsed
+        self.vocab_size = self.length_offset + self.config.num_lengths
 
         self._duration_bins_ms = _build_duration_bins_ms(
             num_bins=self.config.num_duration_bins,
@@ -469,8 +444,6 @@ class PianoTokenizer:
             names.extend(COUNTDOWN_TOKEN_NAMES)
         if self.has_length_tokens:
             names.extend(LENGTH_TOKEN_NAMES)
-        if self.has_elapsed_tokens:
-            names.extend(ELAPSED_TOKEN_NAMES)
         return names
 
     def token_to_name(self, token_id: int) -> str:
@@ -533,12 +506,6 @@ class PianoTokenizer:
         """Return True if ``token_id`` is a static global piece-length bucket token."""
         return self.has_length_tokens and (
             self.length_offset <= token_id < self.length_offset + len(LENGTH_TOKEN_NAMES)
-        )
-
-    def is_elapsed_token(self, token_id: int) -> bool:
-        """Return True if ``token_id`` is a forward elapsed musical clock token."""
-        return self.has_elapsed_tokens and (
-            self.elapsed_offset <= token_id < self.elapsed_offset + len(ELAPSED_TOKEN_NAMES)
         )
 
     def length_to_name(self, length: str | None) -> str:
@@ -868,7 +835,7 @@ class PianoTokenizer:
             if not (0 <= token_id < self.vocab_size):
                 raise ValueError(f"Token ID {token_id} out of range [0, {self.vocab_size})")
 
-            if self.is_countdown_token(token_id) or self.is_elapsed_token(token_id):
+            if self.is_countdown_token(token_id):
                 continue
 
             if self.is_duration_token(token_id):
