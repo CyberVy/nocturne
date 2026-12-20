@@ -150,7 +150,7 @@ def probe_remote(remote_dir: str, timeout: int = 120) -> dict[str, Any]:
     script_path = Path(__file__).resolve()
     remote_script = f"{remote_dir.rstrip('/')}/scripts/remote_setup.py"
     mkdir_cmd = f"mkdir -p {shlex.quote(remote_dir.rstrip('/') + '/scripts')}"
-    code, out, err = _run_cmd([rexec_bin, mkdir_cmd], timeout=30)
+    code, out, err = _run_cmd([rexec_bin, "exec", mkdir_cmd], timeout=30)
     if code != 0:
         raise RuntimeError(f"failed creating remote scripts dir: {err or out}")
 
@@ -159,7 +159,10 @@ def probe_remote(remote_dir: str, timeout: int = 120) -> dict[str, Any]:
         raise RuntimeError(f"failed pushing remote_setup.py: {err or out}")
 
     probe_cmd = f"cd {shlex.quote(remote_dir)} && python3 scripts/remote_setup.py --local --json"
-    code, out, err = _run_cmd([rexec_bin, probe_cmd], timeout=timeout)
+    code, out, err = _run_cmd(
+        [rexec_bin, "exec", "--timeout", str(timeout * 1000), probe_cmd],
+        timeout=timeout,
+    )
     if code != 0:
         raise RuntimeError(f"remote probe failed ({code}): {err or out}")
 
@@ -194,7 +197,10 @@ def install_remote_deps(
         )
 
     full_cmd = " && ".join(commands)
-    code, out, err = _run_cmd([rexec_bin, full_cmd], timeout=timeout)
+    code, out, err = _run_cmd(
+        [rexec_bin, "exec", "--timeout", str(timeout * 1000), full_cmd],
+        timeout=timeout,
+    )
     if code != 0:
         raise RuntimeError(f"remote install failed ({code}): {err or out}")
 

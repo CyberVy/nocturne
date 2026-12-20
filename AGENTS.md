@@ -34,9 +34,10 @@
 
 Early- and mid-stage compute (dataset download, preprocessing, GPU training, MIDI generation, and FluidSynth preview rendering) runs on ephemeral remote GPU instances (Colab / Kaggle) controlled via `rexec`:
 
-- **Inspect & Run**: Use `rexec status` to verify connectivity and `rexec "<cmd>"` / `rexec run <cmd>` to execute remote commands.
-- **Set a Generous `--timeout`**: The default 5-minute timeout is not enough for long tasks (training, large downloads, batch rendering); pass a longer `--timeout` for them.
-- **Sync Code & Small Artifacts**: Push code via `rexec push -r ...` and pull back small outputs (generated `.mid` / `.wav`, logs, metrics) via `rexec pull ...`.
+- **Inspect & Run**: Use `rexec status` to verify connectivity and `rexec exec [options] [--] <cmd...>` (alias: `rexec run`) to execute foreground remote commands, placing `exec` flags (`--cwd`, `--timeout`, `-d`/`--detach`) after `exec` and before `<cmd...>`.
+- **Long-Running Tasks (`exec -d` & `task`)**: Foreground `rexec exec` defaults to a 5-minute (`300000` ms) timeout (override with `--timeout <ms>`). For long tasks (training, large downloads, tokenization, batch rendering), prefer detached background tasks via `rexec exec -d <cmd...>` — they have no timeout by default, preserve logs on the agent, and survive client disconnects. Manage them with `rexec task list`, `rexec task status <id>`, `rexec task logs [-f] [--tail N] <id>`, `rexec task wait <id>`, and `rexec task kill <id>`.
+- **Interactive Terminal (`tty` & `session`)**: Open a remote PTY with `rexec tty [--persistent] [cmd...]` (detach with `Ctrl-]`) and manage sessions via `rexec session list|attach|persist|kill`.
+- **Sync Code & Small Artifacts**: Push code via `rexec push [-r] <local> [remote]` and pull back small outputs (generated `.mid` / `.wav`, logs, metrics) via `rexec pull [-r] [-f] <remote> [local]`.
 - **Keep Large Artifacts Remote & Git-Ignored**: Never commit datasets (`data/`), checkpoints (`checkpoints/`), SoundFonts (`*.sf2`), or rendered audio (`outputs/`).
 - **Checkpoint & Resume Discipline**: Ephemeral GPU sessions can disconnect at any time. Every training script must support deterministic checkpoint saving (model, optimizer, step/epoch, config, best val loss) and clean resumption.
 
