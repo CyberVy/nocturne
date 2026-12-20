@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, replace
@@ -484,13 +485,16 @@ class PianoSequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         style_dropout_prob: float = 0.15,
         section_dropout_prob: float = 0.15,
         countdown_dropout_prob: float = 0.15,
+        length_dropout_prob: float = 0.15,
         seed: int | None = None,
         random_crop: bool = False,
         bos_sample_prob: float = 0.0,
         eos_sample_prob: float = 0.15,
+        piece_sampling: str = "chunk",
         max_piece_tokens: int | None = None,
         use_section_tokens: bool = True,
         use_countdown_tokens: bool | None = None,
+        use_length_tokens: bool = False,
         augment: bool | None = None,
     ) -> None:
         if split not in VALID_SPLITS:
@@ -500,9 +504,13 @@ class PianoSequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         )
         if resolved_use_countdown and not use_section_tokens:
             raise ValueError("use_countdown_tokens=True requires use_section_tokens=True")
-        min_ctx = 2 if use_section_tokens else 1
-        if context_length < min_ctx:
-            raise ValueError(f"context_length must be >= {min_ctx}, got {context_length}")
+        if piece_sampling not in ("chunk", "balanced"):
+            raise ValueError(
+                f"piece_sampling must be 'chunk' or 'balanced', got '{piece_sampling}'"
+            )
+        prefix_len = 1 + int(bool(use_section_tokens)) + int(bool(use_length_tokens))
+        if context_length < prefix_len:
+            raise ValueError(f"context_length must be >= {prefix_len}, got {context_length}")
         if stride is not None and stride < 1:
             raise ValueError(f"stride must be >= 1, got {stride}")
         if pitch_shift_range < 0:
@@ -518,6 +526,10 @@ class PianoSequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         if not (0.0 <= countdown_dropout_prob <= 1.0):
             raise ValueError(
                 f"countdown_dropout_prob must be in [0.0, 1.0], got {countdown_dropout_prob}"
+            )
+        if not (0.0 <= length_dropout_prob <= 1.0):
+            raise ValueError(
+                f"length_dropout_prob must be in [0.0, 1.0], got {length_dropout_prob}"
             )
         if not (0.0 <= bos_sample_prob <= 1.0):
             raise ValueError(f"bos_sample_prob must be in [0.0, 1.0], got {bos_sample_prob}")
@@ -538,13 +550,16 @@ class PianoSequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         self.context_length = context_length
         self.use_section_tokens = bool(use_section_tokens)
         self.use_countdown_tokens = resolved_use_countdown
-        self._max_music_len = context_length - 1 if self.use_section_tokens else context_length
+        self.use_length_tokens = bool(use_length_tokens)
+        self._prefix_len = prefix_len
+        self._max_music_len = context_length - (prefix_len - 1)
         self.stride = self._max_music_len if stride is None else stride
         self.max_piece_tokens = max_piece_tokens
 
         is_train = split == "train"
         self.augment = bool(is_train if augment is None else (augment and is_train))
-        # Never apply train-time augmentations or random cropping to validation or test splits.
+        # Never apply train-time augmentations, balanced resampling, or random cropping
+        # to validation or test splits.
         self.pitch_shift_range = pitch_shift_range if self.augment else 0
         self.time_stretch_range = float(time_stretch_range) if self.augment else 0.0
         self.style_dropout_prob = float(style_dropout_prob) if self.augment else 0.0
@@ -554,6 +569,10 @@ class PianoSequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         self.countdown_dropout_prob = (
             float(countdown_dropout_prob) if (self.augment and self.use_countdown_tokens) else 0.0
         )
+        self.length_dropout_prob = (
+            float(length_dropout_prob) if (self.augment and self.use_length_tokens) else 0.0
+        )
+        self.piece_sampling = piece_sampling if self.augment else "chunk"
         self.random_crop = bool(random_crop) if self.augment else False
         self.bos_sample_prob = (
             float(bos_sample_prob) if (self.augment and self.random_crop) else 0.0
@@ -569,6 +588,7 @@ class PianoSequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
             self.shard.tokenizer_config,
             include_section_tokens=self.use_section_tokens,
             include_countdown_tokens=self.use_countdown_tokens,
+            include_length_tokens=self.use_length_tokens,
         )
         self.tokenizer = PianoTokenizer(self.tokenizer_config)
         self.vocab_size = self.tokenizer.vocab_size
@@ -578,8 +598,27 @@ class PianoSequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
             self._rng = torch.Generator()
             self._rng.manual_seed(seed)
 
+        self._piece_durations_ms: np.ndarray | None = (
+            self._compute_piece_durations_ms() if self.use_length_tokens else None
+        )
         self._included_sequences = 0
         self._chunk_index = self._build_chunk_index()
+
+    def _compute_piece_durations_ms(self) -> np.ndarray:
+        offsets = self.shard.offsets
+        num_sequences = len(offsets) - 1
+        ts_start = self.tokenizer.time_shift_offset
+        ts_end = self.tokenizer.pedal_off_id
+        step_ms = self.tokenizer.config.time_step_ms
+        durations = np.zeros(num_sequences, dtype=np.int64)
+        for seq_idx in range(num_sequences):
+            seq = self.shard.tokens[int(offsets[seq_idx]) : int(offsets[seq_idx + 1])]
+            ts_mask = (seq >= ts_start) & (seq < ts_end)
+            if np.any(ts_mask):
+                durations[seq_idx] = int(
+                    np.sum((seq[ts_mask].astype(np.int64) - ts_start + 1) * step_ms)
+                )
+        return durations
 
     def _build_chunk_index(self) -> np.ndarray:
         chunks: list[tuple[int, int]] = []
@@ -591,6 +630,21 @@ class PianoSequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
             if self.max_piece_tokens is not None and seq_len > self.max_piece_tokens:
                 continue
             included += 1
+            if self.piece_sampling == "balanced":
+                if seq_len <= self._max_music_len:
+                    chunks.append((seq_idx, 0))
+                else:
+                    raw_chunks = max(1, math.ceil(seq_len / self._max_music_len))
+                    num_slots = max(1, round(math.sqrt(raw_chunks)))
+                    max_start = seq_len - self._max_music_len
+                    if num_slots == 1:
+                        chunks.append((seq_idx, 0))
+                    else:
+                        for slot in range(num_slots):
+                            pos = round(slot * max_start / (num_slots - 1))
+                            chunks.append((seq_idx, pos))
+                continue
+
             start = 0
             while start < seq_len:
                 chunks.append((seq_idx, start))
@@ -624,28 +678,31 @@ class PianoSequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
 
         eos_anchored = False
         if self.random_crop:
-            u = (
-                float(torch.rand((1,), generator=self._rng).item())
-                if (self.bos_sample_prob > 0.0 or self.eos_sample_prob > 0.0)
-                else 1.0
-            )
-            if u < self.bos_sample_prob:
+            if seq_len <= max_music_len:
+                # Always keep pieces that fit completely inside the window intact from BOS to EOS.
                 start = 0
-            elif u < self.bos_sample_prob + self.eos_sample_prob:
-                eos_anchored = True
-                max_tail = min(seq_len, max_music_len)
-                min_tail = min(max_tail, max(64, max_music_len // 4))
-                tail_len = (
-                    int(torch.randint(min_tail, max_tail + 1, (1,), generator=self._rng).item())
-                    if min_tail < max_tail
-                    else max_tail
-                )
-                start = seq_len - tail_len
             else:
-                max_start = seq_len - max_music_len
-                if max_start <= 0:
+                u = (
+                    float(torch.rand((1,), generator=self._rng).item())
+                    if (self.bos_sample_prob > 0.0 or self.eos_sample_prob > 0.0)
+                    else 1.0
+                )
+                if u < self.bos_sample_prob:
                     start = 0
+                elif u < self.bos_sample_prob + self.eos_sample_prob:
+                    eos_anchored = True
+                    max_tail = min(seq_len, max_music_len)
+                    min_tail = min(max_tail, max(64, max_music_len // 4))
+                    tail_len = (
+                        int(
+                            torch.randint(min_tail, max_tail + 1, (1,), generator=self._rng).item()
+                        )
+                        if min_tail < max_tail
+                        else max_tail
+                    )
+                    start = seq_len - tail_len
                 else:
+                    max_start = seq_len - max_music_len
                     start = int(
                         torch.randint(0, max_start + 1, (1,), generator=self._rng).item()
                     )
@@ -670,10 +727,11 @@ class PianoSequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
                 if shift != 0:
                     music_slice = transpose_tokens(music_slice, shift, self.tokenizer)
 
+        time_scale = 1.0
         if self.time_stretch_range > 0.0:
             u_scale = float(torch.rand((1,), generator=self._rng).item())
-            scale = (1.0 - self.time_stretch_range) + (2.0 * self.time_stretch_range * u_scale)
-            music_slice = time_stretch_tokens(music_slice, scale, self.tokenizer)
+            time_scale = (1.0 - self.time_stretch_range) + (2.0 * self.time_stretch_range * u_scale)
+            music_slice = time_stretch_tokens(music_slice, time_scale, self.tokenizer)
             if music_slice.size > max_music_len:
                 if eos_anchored or (rel_end >= seq_len and start > 0):
                     # Preserve EOS at the tail when time-stretch expands an ending slice.
@@ -698,10 +756,7 @@ class PianoSequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
             if u_style < self.style_dropout_prob:
                 style_token = self.tokenizer.style_uncond_id
 
-        valid_len = int(music_slice.size)
-        input_ids = torch.full((self.context_length,), self.tokenizer.pad_id, dtype=torch.long)
-        target_ids = torch.full((self.context_length,), self.tokenizer.pad_id, dtype=torch.long)
-
+        prefix_tokens: list[int] = [style_token]
         if self.use_section_tokens:
             section_token = self.tokenizer.section_token_for_window(
                 start, rel_end, seq_len, eos_anchored=eos_anchored
@@ -711,25 +766,38 @@ class PianoSequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
                 if u_sec < self.section_dropout_prob:
                     assert self.tokenizer.section_unspec_id is not None
                     section_token = self.tokenizer.section_unspec_id
+            prefix_tokens.append(section_token)
 
-            window = np.empty(valid_len + 2, dtype=np.int64)
-            window[0] = style_token
-            window[1] = section_token
-            window[2:] = music_slice
-            span = valid_len + 1
-            input_ids[:span] = torch.from_numpy(window[:-1])
-            target_ids[:span] = torch.from_numpy(window[1:])
-            # Never penalize predicting SECTION from STYLE; compute loss strictly on music tokens.
-            target_ids[0] = self.tokenizer.pad_id
-            if self.use_countdown_tokens:
-                cd_start = self.tokenizer.countdown_offset
-                cd_end = cd_start + self.tokenizer.config.num_countdowns
-                target_ids[(target_ids >= cd_start) & (target_ids < cd_end)] = self.tokenizer.pad_id
-        else:
-            window = np.empty(valid_len + 1, dtype=np.int64)
-            window[0] = style_token
-            window[1:] = music_slice
-            input_ids[:valid_len] = torch.from_numpy(window[:-1])
-            target_ids[:valid_len] = torch.from_numpy(window[1:])
+        if self.use_length_tokens:
+            assert self._piece_durations_ms is not None
+            scaled_duration_ms = float(self._piece_durations_ms[seq_idx]) * time_scale
+            length_token = self.tokenizer.duration_ms_to_length_token(scaled_duration_ms)
+            if self.length_dropout_prob > 0.0:
+                u_len = float(torch.rand((1,), generator=self._rng).item())
+                if u_len < self.length_dropout_prob:
+                    assert self.tokenizer.length_unspec_id is not None
+                    length_token = self.tokenizer.length_unspec_id
+            prefix_tokens.append(length_token)
+
+        valid_len = int(music_slice.size)
+        prefix_len = len(prefix_tokens)
+        input_ids = torch.full((self.context_length,), self.tokenizer.pad_id, dtype=torch.long)
+        target_ids = torch.full((self.context_length,), self.tokenizer.pad_id, dtype=torch.long)
+
+        window = np.empty(valid_len + prefix_len, dtype=np.int64)
+        for idx_p, tok_p in enumerate(prefix_tokens):
+            window[idx_p] = tok_p
+        window[prefix_len:] = music_slice
+
+        span = valid_len + prefix_len - 1
+        input_ids[:span] = torch.from_numpy(window[:-1])
+        target_ids[:span] = torch.from_numpy(window[1:])
+        # Never penalize predicting conditioning prefix tokens; compute loss strictly on music.
+        if prefix_len > 1:
+            target_ids[: prefix_len - 1] = self.tokenizer.pad_id
+        if self.use_countdown_tokens:
+            cd_start = self.tokenizer.countdown_offset
+            cd_end = cd_start + self.tokenizer.config.num_countdowns
+            target_ids[(target_ids >= cd_start) & (target_ids < cd_end)] = self.tokenizer.pad_id
 
         return input_ids, target_ids

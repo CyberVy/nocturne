@@ -131,6 +131,16 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
+        "--length",
+        type=str,
+        default=None,
+        help=(
+            "Static global piece-length conditioning prefix (unspec, short <3m, "
+            "medium 3-6m, long 6-10m, epic >=10m). Requires a checkpoint trained with "
+            "LENGTH_* tokens."
+        ),
+    )
+    parser.add_argument(
         "--auto-ending",
         action="store_true",
         help=(
@@ -191,7 +201,7 @@ def main(argv: list[str] | None = None) -> int:
     device = resolve_device(args.device)
     model, tokenizer = load_checkpoint_for_generation(args.checkpoint, device=device)
 
-    prefix_len = 2 if tokenizer.has_section_tokens else 1
+    prefix_len = 1 + int(tokenizer.has_section_tokens) + int(tokenizer.has_length_tokens)
     prompt_tokens: list[int] | None = None
     if args.prompt_midi is not None:
         if args.prompt_max_tokens is not None and args.prompt_max_tokens < 1:
@@ -219,6 +229,7 @@ def main(argv: list[str] | None = None) -> int:
         max_consecutive_time_shifts=args.max_consecutive_time_shifts,
         style=args.style,
         section=args.section,
+        length=args.length,
         auto_ending=args.auto_ending,
         target_ending_ratio=args.target_ending_ratio,
         target_duration_sec=args.target_duration_sec,
@@ -248,6 +259,9 @@ def main(argv: list[str] | None = None) -> int:
     if config.target_duration_sec is not None:
         cd_note = "+countdown" if tokenizer.has_countdown_tokens else ""
         section_desc += f", target_duration_sec={config.target_duration_sec:.1f}{cd_note}"
+    if tokenizer.has_length_tokens:
+        len_name = tokenizer.length_to_name(config.length)
+        section_desc += f", length={len_name}"
 
     prompt_len = (len(prompt_tokens) + prefix_len) if prompt_tokens is not None else prefix_len + 1
     prompt_desc = (

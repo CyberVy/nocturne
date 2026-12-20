@@ -11,6 +11,7 @@ import sys
 from pathlib import Path
 
 import mido
+import torch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -712,3 +713,229 @@ def test_v2_cli_pipeline_tokenize_train_resume_export_generate_evaluate(tmp_path
         "cpu",
     )
     _assert_valid_midi(dpo_gen_mid)
+
+
+def test_long_context_rope_extension_and_length_tokens_e2e(tmp_path: Path) -> None:
+    """Black-box CLI test: 300-vocab base -> Stage 1 (305 LENGTH_*, ctx 32->64, theta=50k)
+    -> Stage 2 (ctx 64->128, theta=300k, balanced sampling) -> static --length generation.
+    """
+    maestro_root = _create_mini_maestro(tmp_path / "maestro")
+    token_dir = tmp_path / "tokens_v2"
+    _run_cli(
+        "scripts/tokenize_maestro.py",
+        "--data-dir",
+        str(maestro_root),
+        "--output-dir",
+        str(token_dir),
+    )
+
+    # 1) Train a compact 300-vocab base checkpoint at ctx=32 (mirroring phase2_5_stage2_medium).
+    base_dir = tmp_path / "ckpt_base_300"
+    _run_cli(
+        "scripts/train.py",
+        "--token-dir",
+        str(token_dir),
+        "--output-dir",
+        str(base_dir),
+        "--preset",
+        "small",
+        "--d-model",
+        "64",
+        "--n-heads",
+        "4",
+        "--n-layers",
+        "2",
+        "--d-ff",
+        "128",
+        "--context-length",
+        "32",
+        "--no-section-tokens",
+        "--batch-size",
+        "2",
+        "--grad-accum-steps",
+        "1",
+        "--max-steps",
+        "2",
+        "--warmup-steps",
+        "1",
+        "--eval-interval",
+        "2",
+        "--save-interval",
+        "2",
+        "--log-interval",
+        "1",
+        "--num-workers",
+        "0",
+        "--precision",
+        "fp32",
+        "--device",
+        "cpu",
+    )
+    base_inf = base_dir / "best_inference.pt"
+    assert base_inf.is_file()
+    base_payload = torch.load(base_inf, map_location="cpu", weights_only=False)
+    assert base_payload["model_config"]["vocab_size"] == 300
+    assert base_payload["model_config"]["max_seq_len"] == 32
+
+    # 2) Stage 1: warm-start 300 -> 305 (LENGTH_*), extend ctx 32 -> 64, theta 10k -> 50k.
+    stage1_dir = tmp_path / "ckpt_stage1_len"
+    stage1_proc = _run_cli(
+        "scripts/train.py",
+        "--token-dir",
+        str(token_dir),
+        "--output-dir",
+        str(stage1_dir),
+        "--init-from",
+        str(base_inf),
+        "--context-length",
+        "64",
+        "--rope-theta",
+        "50000",
+        "--no-section-tokens",
+        "--no-countdown-tokens",
+        "--use-length-tokens",
+        "--length-dropout-prob",
+        "0.15",
+        "--piece-sampling",
+        "balanced",
+        "--random-crop",
+        "--bos-sample-prob",
+        "0.15",
+        "--eos-sample-prob",
+        "0.15",
+        "--batch-size",
+        "2",
+        "--grad-accum-steps",
+        "1",
+        "--max-steps",
+        "2",
+        "--warmup-steps",
+        "1",
+        "--eval-interval",
+        "2",
+        "--save-interval",
+        "2",
+        "--log-interval",
+        "1",
+        "--num-workers",
+        "0",
+        "--precision",
+        "fp32",
+        "--device",
+        "cpu",
+    )
+    assert "vocab_ext=300->305" in stage1_proc.stdout
+    assert "max_seq_len=32->64" in stage1_proc.stdout
+    assert "rope_theta=10000->50000" in stage1_proc.stdout
+    assert "sampling=balanced" in stage1_proc.stdout
+    stage1_inf = stage1_dir / "best_inference.pt"
+    assert stage1_inf.is_file()
+    s1_payload = torch.load(stage1_inf, map_location="cpu", weights_only=False)
+    assert s1_payload["model_config"]["vocab_size"] == 305
+    assert s1_payload["model_config"]["max_seq_len"] == 64
+    assert s1_payload["model_config"]["rope_theta"] == 50000.0
+    assert s1_payload["tokenizer_config"]["include_length_tokens"] is True
+    assert s1_payload["tokenizer_config"]["include_section_tokens"] is False
+    assert s1_payload["tokenizer_config"]["include_countdown_tokens"] is False
+
+    # 3) Stage 2: continue extending ctx 64 -> 128, theta 50k -> 300k from Stage 1.
+    stage2_dir = tmp_path / "ckpt_stage2_len"
+    stage2_proc = _run_cli(
+        "scripts/train.py",
+        "--token-dir",
+        str(token_dir),
+        "--output-dir",
+        str(stage2_dir),
+        "--init-from",
+        str(stage1_inf),
+        "--context-length",
+        "128",
+        "--rope-theta",
+        "300000",
+        "--no-section-tokens",
+        "--no-countdown-tokens",
+        "--use-length-tokens",
+        "--piece-sampling",
+        "balanced",
+        "--random-crop",
+        "--batch-size",
+        "2",
+        "--grad-accum-steps",
+        "1",
+        "--max-steps",
+        "2",
+        "--warmup-steps",
+        "1",
+        "--eval-interval",
+        "2",
+        "--save-interval",
+        "2",
+        "--log-interval",
+        "1",
+        "--num-workers",
+        "0",
+        "--precision",
+        "fp32",
+        "--device",
+        "cpu",
+    )
+    assert "max_seq_len=64->128" in stage2_proc.stdout
+    assert "rope_theta=50000->300000" in stage2_proc.stdout
+    stage2_inf = stage2_dir / "best_inference.pt"
+    assert stage2_inf.is_file()
+    s2_payload = torch.load(stage2_inf, map_location="cpu", weights_only=False)
+    assert s2_payload["model_config"]["max_seq_len"] == 128
+    assert s2_payload["model_config"]["rope_theta"] == 300000.0
+
+    # 4) Single-window KV-cached vs uncached greedy parity with static LENGTH_MEDIUM + CFG.
+    cached_mid = tmp_path / "len_cached.mid"
+    uncached_mid = tmp_path / "len_uncached.mid"
+    for out_path, extra in ((cached_mid, ()), (uncached_mid, ("--no-cache",))):
+        gen_proc = _run_cli(
+            "scripts/generate.py",
+            "--checkpoint",
+            str(stage2_inf),
+            "--output",
+            str(out_path),
+            "--style",
+            "chopin",
+            "--length",
+            "medium",
+            "--cfg-scale",
+            "1.5",
+            "--max-new-tokens",
+            "80",
+            "--no-eos",
+            "--temperature",
+            "0.0",
+            "--device",
+            "cpu",
+            *extra,
+        )
+        assert "length=LENGTH_MEDIUM" in gen_proc.stdout
+        _assert_valid_midi(out_path)
+    assert cached_mid.read_bytes() == uncached_mid.read_bytes()
+
+    # 5) Legacy 300-vocab checkpoint rejects --length cleanly.
+    bad_proc = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts/generate.py"),
+            "--checkpoint",
+            str(base_inf),
+            "--output",
+            str(tmp_path / "bad.mid"),
+            "--length",
+            "medium",
+            "--max-new-tokens",
+            "8",
+            "--device",
+            "cpu",
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_proc.returncode != 0
+    assert "LENGTH_*" in bad_proc.stderr

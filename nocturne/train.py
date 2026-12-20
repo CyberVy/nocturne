@@ -33,19 +33,23 @@ class TrainConfig:
     output_dir: str
     model_preset: str = "base"
     context_length: int = 2048
+    rope_theta: float | None = None
     stride: int | None = None
     pitch_shift_range: int = 6
     time_stretch_range: float = 0.05
     style_dropout_prob: float = 0.15
     section_dropout_prob: float = 0.15
     countdown_dropout_prob: float = 0.15
+    length_dropout_prob: float = 0.15
     gradient_checkpointing: bool = False
     random_crop: bool = False
     bos_sample_prob: float = 0.0
     eos_sample_prob: float = 0.15
+    piece_sampling: str = "chunk"
     max_piece_tokens: int | None = None
     use_section_tokens: bool = True
     use_countdown_tokens: bool = True
+    use_length_tokens: bool = False
     auto_resume: bool = False
     batch_size: int = 16
     grad_accum_steps: int = 4
@@ -67,9 +71,15 @@ class TrainConfig:
     device: str = "auto"
 
     def __post_init__(self) -> None:
-        min_ctx = 2 if self.use_section_tokens else 1
+        min_ctx = 1 + int(self.use_section_tokens) + int(self.use_length_tokens)
         if self.context_length < min_ctx:
             raise ValueError(f"context_length must be >= {min_ctx}, got {self.context_length}")
+        if self.rope_theta is not None and self.rope_theta <= 0.0:
+            raise ValueError(f"rope_theta must be > 0.0 when set, got {self.rope_theta}")
+        if self.piece_sampling not in ("chunk", "balanced"):
+            raise ValueError(
+                f"piece_sampling must be 'chunk' or 'balanced', got '{self.piece_sampling}'"
+            )
         if self.batch_size < 1:
             raise ValueError(f"batch_size must be >= 1, got {self.batch_size}")
         if self.grad_accum_steps < 1:
@@ -124,6 +134,10 @@ class TrainConfig:
         if not (0.0 <= self.countdown_dropout_prob <= 1.0):
             raise ValueError(
                 f"countdown_dropout_prob must be in [0.0, 1.0], got {self.countdown_dropout_prob}"
+            )
+        if not (0.0 <= self.length_dropout_prob <= 1.0):
+            raise ValueError(
+                f"length_dropout_prob must be in [0.0, 1.0], got {self.length_dropout_prob}"
             )
         if self.use_countdown_tokens and not self.use_section_tokens:
             raise ValueError("use_countdown_tokens=True requires use_section_tokens=True")
@@ -582,13 +596,16 @@ def _train_loop(
         style_dropout_prob=train_config.style_dropout_prob,
         section_dropout_prob=train_config.section_dropout_prob,
         countdown_dropout_prob=train_config.countdown_dropout_prob,
+        length_dropout_prob=train_config.length_dropout_prob,
         seed=dataset_seed,
         random_crop=train_config.random_crop,
         bos_sample_prob=train_config.bos_sample_prob,
         eos_sample_prob=train_config.eos_sample_prob,
+        piece_sampling=train_config.piece_sampling,
         max_piece_tokens=train_config.max_piece_tokens,
         use_section_tokens=train_config.use_section_tokens,
         use_countdown_tokens=train_config.use_countdown_tokens,
+        use_length_tokens=train_config.use_length_tokens,
     )
     val_dataset = PianoSequenceDataset(
         token_dir=train_config.token_dir,
@@ -600,9 +617,11 @@ def _train_loop(
         style_dropout_prob=0.0,
         section_dropout_prob=0.0,
         countdown_dropout_prob=0.0,
+        length_dropout_prob=0.0,
         eos_sample_prob=0.0,
         use_section_tokens=train_config.use_section_tokens,
         use_countdown_tokens=train_config.use_countdown_tokens,
+        use_length_tokens=train_config.use_length_tokens,
     )
     if len(train_dataset) == 0:
         raise ValueError(f"Training dataset at {train_config.token_dir} produced 0 chunks")
@@ -613,6 +632,8 @@ def _train_loop(
     resume_checkpoint: dict[str, Any] | None = None
     init_checkpoint: dict[str, Any] | None = None
     init_old_vocab_size: int | None = None
+    init_old_max_seq_len: int | None = None
+    init_old_rope_theta: float | None = None
     if effective_resume_from is not None:
         resume_checkpoint = load_checkpoint(effective_resume_from, map_location=device)
         ckpt_tok_cfg = TokenizerConfig.from_dict(resume_checkpoint["tokenizer_config"])
@@ -636,6 +657,8 @@ def _train_loop(
             )
         ckpt_model_cfg = ModelConfig.from_dict(init_checkpoint["model_config"])
         init_old_vocab_size = ckpt_model_cfg.vocab_size
+        init_old_max_seq_len = ckpt_model_cfg.max_seq_len
+        init_old_rope_theta = ckpt_model_cfg.rope_theta
         if init_checkpoint.get("tokenizer_config") is not None:
             ckpt_tok_cfg = TokenizerConfig.from_dict(init_checkpoint["tokenizer_config"])
             old_tok = PianoTokenizer(ckpt_tok_cfg)
@@ -645,6 +668,7 @@ def _train_loop(
                     ckpt_tok_cfg,
                     include_section_tokens=tokenizer_config.include_section_tokens,
                     include_countdown_tokens=tokenizer_config.include_countdown_tokens,
+                    include_length_tokens=tokenizer_config.include_length_tokens,
                 )
                 != tokenizer_config
             ):
@@ -662,9 +686,17 @@ def _train_loop(
                         f"Init checkpoint token {tok_id} ('{old_tok.token_to_name(tok_id)}') "
                         f"does not match target ('{new_tok.token_to_name(tok_id)}')"
                     )
+        target_max_seq_len = max(ckpt_model_cfg.max_seq_len, train_config.context_length)
+        target_rope_theta = (
+            ckpt_model_cfg.rope_theta
+            if train_config.rope_theta is None
+            else float(train_config.rope_theta)
+        )
         resolved_model_config = replace(
             ckpt_model_cfg,
             vocab_size=vocab_size,
+            max_seq_len=target_max_seq_len,
+            rope_theta=target_rope_theta,
             gradient_checkpointing=train_config.gradient_checkpointing,
         )
         if model_config is not None and replace(
@@ -674,11 +706,16 @@ def _train_loop(
     elif model_config is not None:
         resolved_model_config = model_config
     else:
+        preset_overrides: dict[str, Any] = {
+            "vocab_size": vocab_size,
+            "max_seq_len": train_config.context_length,
+            "gradient_checkpointing": train_config.gradient_checkpointing,
+        }
+        if train_config.rope_theta is not None:
+            preset_overrides["rope_theta"] = float(train_config.rope_theta)
         resolved_model_config = ModelConfig.from_preset(
             train_config.model_preset,
-            vocab_size=vocab_size,
-            max_seq_len=train_config.context_length,
-            gradient_checkpointing=train_config.gradient_checkpointing,
+            **preset_overrides,
         )
 
     if resolved_model_config.vocab_size != vocab_size:
@@ -726,10 +763,22 @@ def _train_loop(
                 if init_old_vocab_size < vocab_size
                 else ""
             )
+            ctx_note = (
+                f", max_seq_len={init_old_max_seq_len}->{resolved_model_config.max_seq_len}"
+                if init_old_max_seq_len is not None
+                and resolved_model_config.max_seq_len != init_old_max_seq_len
+                else ""
+            )
+            theta_note = (
+                f", rope_theta={init_old_rope_theta:g}->{resolved_model_config.rope_theta:g}"
+                if init_old_rope_theta is not None
+                and resolved_model_config.rope_theta != init_old_rope_theta
+                else ""
+            )
             print(
                 f"Warm-starting weights from {effective_init_from} "
-                f"(source step={src_step}, dtype={src_dtype} -> fp32{vocab_note}; "
-                "fresh AdamW, step=0)",
+                f"(source step={src_step}, dtype={src_dtype} -> fp32"
+                f"{vocab_note}{ctx_note}{theta_note}; fresh AdamW, step=0)",
                 flush=True,
             )
 
@@ -747,16 +796,32 @@ def _train_loop(
     precision_label = str(autocast_dtype).replace("torch.", "") if autocast_dtype else "fp32"
     if dist_ctx.is_master:
         ddp_label = f", ddp_world={dist_ctx.world_size}" if dist_ctx.enabled else ""
+        sdpa_label = ""
+        if device.type == "cuda":
+            gpu_name = torch.cuda.get_device_name(device)
+            flash_ok = torch.backends.cuda.flash_sdp_enabled()
+            mem_eff_ok = torch.backends.cuda.mem_efficient_sdp_enabled()
+            math_ok = torch.backends.cuda.math_sdp_enabled()
+            sdpa_label = (
+                f", gpu={gpu_name}, sdpa=(flash={flash_ok},mem_eff={mem_eff_ok},math={math_ok})"
+            )
         print(
             f"Training PianoTransformer ({param_count:,} params) on {device} "
             f"[precision={precision_label}, scaler={scaler.is_enabled()}, "
-            f"grad_ckpt={resolved_model_config.gradient_checkpointing}{ddp_label}]",
+            f"grad_ckpt={resolved_model_config.gradient_checkpointing}, "
+            f"max_seq_len={resolved_model_config.max_seq_len}, "
+            f"rope_theta={resolved_model_config.rope_theta:g}{ddp_label}{sdpa_label}]",
             flush=True,
         )
         crop_label = (
             f", random_crop=True(bos={train_config.bos_sample_prob:.2f},"
             f"eos={train_config.eos_sample_prob:.2f})"
             if train_config.random_crop
+            else ""
+        )
+        sampling_label = (
+            f", sampling={train_config.piece_sampling}"
+            if train_config.piece_sampling != "chunk"
             else ""
         )
         sec_label = (
@@ -768,6 +833,11 @@ def _train_loop(
             f", cd_drop={train_config.countdown_dropout_prob:.2f}"
             if train_config.use_countdown_tokens
             else ", countdowns=off"
+        )
+        len_label = (
+            f", len_drop={train_config.length_dropout_prob:.2f}"
+            if train_config.use_length_tokens
+            else ""
         )
         piece_label = (
             f", max_piece_tok={train_config.max_piece_tokens}"
@@ -782,10 +852,11 @@ def _train_loop(
         print(
             f"Data: train={len(train_dataset):,} chunks ({train_dataset.num_sequences} seqs), "
             f"val={len(val_dataset):,} chunks | "
-            f"ctx={train_config.context_length}{crop_label}, "
+            f"ctx={train_config.context_length}{sampling_label}{crop_label}, "
             f"pitch_shift=+/-{train_config.pitch_shift_range}, "
             f"time_stretch=+/-{train_config.time_stretch_range:.2f}, "
-            f"style_drop={train_config.style_dropout_prob:.2f}{sec_label}{cd_label}{piece_label} | "
+            f"style_drop={train_config.style_dropout_prob:.2f}"
+            f"{sec_label}{cd_label}{len_label}{piece_label} | "
             f"batch={batch_label} | "
             f"steps={start_step}->{train_config.max_steps}",
             flush=True,

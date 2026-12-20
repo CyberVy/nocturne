@@ -17,6 +17,10 @@ Token layout (default config, vocab_size = 308; legacy 305 without countdowns, 3
   - Conductor Countdown cues (3, appended at IDs 305..307):
     COUNTDOWN_30S, COUNTDOWN_15S, COUNTDOWN_5S (preserving IDs 0..304
     bit-identically for zero-re-tokenization warm-start)
+  - Optional static global Length-bucket control tokens (5, appended after
+    countdown/section/pedal when include_length_tokens=True):
+    LENGTH_UNSPEC, LENGTH_SHORT (<3m), LENGTH_MEDIUM (3-6m), LENGTH_LONG (6-10m),
+    LENGTH_EPIC (>=10m)
 """
 
 from __future__ import annotations
@@ -97,6 +101,50 @@ COUNTDOWN_THRESHOLDS_MS: tuple[tuple[str, int], ...] = (
     ("COUNTDOWN_5S", 5_000),
 )
 COUNTDOWN_TOKEN_NAMES: tuple[str, ...] = tuple(name for name, _ in COUNTDOWN_THRESHOLDS_MS)
+LENGTH_TOKEN_NAMES: tuple[str, ...] = (
+    "LENGTH_UNSPEC",
+    "LENGTH_SHORT",
+    "LENGTH_MEDIUM",
+    "LENGTH_LONG",
+    "LENGTH_EPIC",
+)
+# Global piece duration bucket upper bounds in milliseconds: <3m, 3-6m, 6-10m, >=10m.
+LENGTH_BUCKET_BOUNDS_MS: tuple[tuple[str, int], ...] = (
+    ("LENGTH_SHORT", 180_000),
+    ("LENGTH_MEDIUM", 360_000),
+    ("LENGTH_LONG", 600_000),
+)
+_LENGTH_ALIAS_TO_NAME: dict[str, str] = {name.lower(): name for name in LENGTH_TOKEN_NAMES}
+_LENGTH_ALIAS_TO_NAME.update(
+    {
+        "unspec": "LENGTH_UNSPEC",
+        "unspecified": "LENGTH_UNSPEC",
+        "none": "LENGTH_UNSPEC",
+        "short": "LENGTH_SHORT",
+        "medium": "LENGTH_MEDIUM",
+        "mid": "LENGTH_MEDIUM",
+        "long": "LENGTH_LONG",
+        "epic": "LENGTH_EPIC",
+        "extended": "LENGTH_EPIC",
+    }
+)
+
+
+def resolve_length_name(length: str | None) -> str:
+    """Resolve a length bucket name or short alias to its canonical LENGTH_* token name."""
+    if length is None:
+        return "LENGTH_UNSPEC"
+    normalized = _normalize_ascii_lower(length)
+    if not normalized:
+        return "LENGTH_UNSPEC"
+    resolved = _LENGTH_ALIAS_TO_NAME.get(normalized)
+    if resolved is None:
+        raise ValueError(
+            f"Unknown length '{length}'; expected one of unspec, short, medium, long, epic"
+        )
+    return resolved
+
+
 _SECTION_ALIAS_TO_NAME: dict[str, str] = {
     name.lower(): name for name in SECTION_TOKEN_NAMES
 }
@@ -225,6 +273,7 @@ class TokenizerConfig:
     sustain_threshold: int = 64
     include_section_tokens: bool = True
     include_countdown_tokens: bool = True
+    include_length_tokens: bool = False
 
     def __post_init__(self) -> None:
         if self.version != TOKENIZER_VERSION:
@@ -279,6 +328,10 @@ class TokenizerConfig:
     def num_countdowns(self) -> int:
         return len(COUNTDOWN_TOKEN_NAMES) if self.include_countdown_tokens else 0
 
+    @property
+    def num_lengths(self) -> int:
+        return len(LENGTH_TOKEN_NAMES) if self.include_length_tokens else 0
+
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
@@ -291,9 +344,11 @@ class TokenizerConfig:
             )
         data = dict(payload)
         # Legacy 300-token manifests/checkpoints omit include_section_tokens;
-        # legacy 300/305-token manifests/checkpoints omit include_countdown_tokens.
+        # legacy 300/305-token manifests/checkpoints omit include_countdown_tokens;
+        # legacy 300/305/308-token manifests/checkpoints omit include_length_tokens.
         data.setdefault("include_section_tokens", False)
         data.setdefault("include_countdown_tokens", False)
+        data.setdefault("include_length_tokens", False)
         return cls(**data)
 
 
@@ -344,7 +399,21 @@ class PianoTokenizer:
             self.countdown_15s_id = None
             self.countdown_5s_id = None
             self.countdown_schedule_ms = ()
-        self.vocab_size = self.countdown_offset + self.config.num_countdowns
+        self.length_offset = self.countdown_offset + self.config.num_countdowns
+        self.has_length_tokens = self.config.include_length_tokens
+        if self.has_length_tokens:
+            self.length_unspec_id: int | None = self.length_offset
+            self.length_short_id: int | None = self.length_offset + 1
+            self.length_medium_id: int | None = self.length_offset + 2
+            self.length_long_id: int | None = self.length_offset + 3
+            self.length_epic_id: int | None = self.length_offset + 4
+        else:
+            self.length_unspec_id = None
+            self.length_short_id = None
+            self.length_medium_id = None
+            self.length_long_id = None
+            self.length_epic_id = None
+        self.vocab_size = self.length_offset + self.config.num_lengths
 
         self._duration_bins_ms = _build_duration_bins_ms(
             num_bins=self.config.num_duration_bins,
@@ -375,6 +444,8 @@ class PianoTokenizer:
             names.extend(SECTION_TOKEN_NAMES)
         if self.has_countdown_tokens:
             names.extend(COUNTDOWN_TOKEN_NAMES)
+        if self.has_length_tokens:
+            names.extend(LENGTH_TOKEN_NAMES)
         return names
 
     def token_to_name(self, token_id: int) -> str:
@@ -432,6 +503,35 @@ class PianoTokenizer:
         return self.has_countdown_tokens and (
             self.countdown_offset <= token_id < self.countdown_offset + len(COUNTDOWN_TOKEN_NAMES)
         )
+
+    def is_length_token(self, token_id: int) -> bool:
+        """Return True if ``token_id`` is a static global piece-length bucket token."""
+        return self.has_length_tokens and (
+            self.length_offset <= token_id < self.length_offset + len(LENGTH_TOKEN_NAMES)
+        )
+
+    def length_to_name(self, length: str | None) -> str:
+        """Resolve a length bucket alias to its canonical LENGTH_* token name."""
+        return resolve_length_name(length)
+
+    def length_to_token(self, length: str | None) -> int:
+        """Resolve a length bucket alias to its token ID (requires include_length_tokens=True)."""
+        if not self.has_length_tokens:
+            raise ValueError("Tokenizer does not include LENGTH_* tokens")
+        return self._name_to_id[resolve_length_name(length)]
+
+    def duration_ms_to_length_token(self, duration_ms: float) -> int:
+        """Map a piece's total duration in milliseconds to its static LENGTH_* bucket token ID."""
+        if not self.has_length_tokens:
+            raise ValueError("Tokenizer does not include LENGTH_* tokens")
+        if duration_ms <= 0.0:
+            assert self.length_unspec_id is not None
+            return self.length_unspec_id
+        for bucket_name, upper_ms in LENGTH_BUCKET_BOUNDS_MS:
+            if duration_ms < upper_ms:
+                return self._name_to_id[bucket_name]
+        assert self.length_epic_id is not None
+        return self.length_epic_id
 
     def section_to_name(self, section: str | None) -> str:
         """Resolve a section alias to its canonical SECTION_* token name."""
@@ -754,6 +854,7 @@ class PianoTokenizer:
                 token_id in (self.pad_id, self.bos_id)
                 or self.is_style_token(token_id)
                 or self.is_section_token(token_id)
+                or self.is_length_token(token_id)
             ):
                 continue
             if token_id == self.eos_id:

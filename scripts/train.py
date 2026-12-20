@@ -48,6 +48,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Sequence context window length in tokens (default: preset max_seq_len).",
     )
     parser.add_argument(
+        "--rope-theta",
+        type=float,
+        default=None,
+        help=(
+            "Override RoPE base frequency theta (e.g., 50000 for ctx=4096, 300000 for ctx=12288; "
+            "default: keep preset or init checkpoint value)."
+        ),
+    )
+    parser.add_argument(
         "--stride",
         type=int,
         default=None,
@@ -87,6 +96,15 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--length-dropout-prob",
+        type=float,
+        default=0.15,
+        help=(
+            "Train-only probability of dropping static LENGTH_* prefix to LENGTH_UNSPEC "
+            "(default: 0.15)."
+        ),
+    )
+    parser.add_argument(
         "--no-section-tokens",
         action="store_true",
         help="Disable SECTION_* musical-form prefix tokens (legacy 300-token v2 layout).",
@@ -95,6 +113,23 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-countdown-tokens",
         action="store_true",
         help="Disable inline COUNTDOWN_30S/15S/5S tokens (legacy 305-token v2 layout).",
+    )
+    parser.add_argument(
+        "--use-length-tokens",
+        action="store_true",
+        help=(
+            "Enable static global LENGTH_* piece-duration bucket prefix tokens "
+            "(UNSPEC, SHORT <3m, MEDIUM 3-6m, LONG 6-10m, EPIC >=10m)."
+        ),
+    )
+    parser.add_argument(
+        "--piece-sampling",
+        choices=("chunk", "balanced"),
+        default="chunk",
+        help=(
+            "Train-only window sampling distribution: 'chunk' (linear in piece length) or "
+            "'balanced' (sqrt-weighted per piece so long pieces do not drown out full pieces)."
+        ),
     )
     parser.add_argument(
         "--gradient-checkpointing",
@@ -197,24 +232,29 @@ def main(argv: list[str] | None = None) -> int:
     )
     use_section_tokens = not args.no_section_tokens
     use_countdown_tokens = use_section_tokens and (not args.no_countdown_tokens)
+    use_length_tokens = bool(args.use_length_tokens)
     train_config = TrainConfig(
         token_dir=str(args.token_dir),
         output_dir=str(args.output_dir),
         model_preset=args.preset,
         context_length=context_length,
+        rope_theta=args.rope_theta,
         stride=args.stride,
         pitch_shift_range=args.pitch_shift_range,
         time_stretch_range=args.time_stretch_range,
         style_dropout_prob=args.style_dropout_prob,
         section_dropout_prob=args.section_dropout_prob,
         countdown_dropout_prob=args.countdown_dropout_prob,
+        length_dropout_prob=args.length_dropout_prob,
         gradient_checkpointing=args.gradient_checkpointing,
         random_crop=args.random_crop,
         bos_sample_prob=args.bos_sample_prob,
         eos_sample_prob=args.eos_sample_prob,
+        piece_sampling=args.piece_sampling,
         max_piece_tokens=args.max_piece_tokens,
         use_section_tokens=use_section_tokens,
         use_countdown_tokens=use_countdown_tokens,
+        use_length_tokens=use_length_tokens,
         auto_resume=args.auto_resume,
         batch_size=args.batch_size,
         grad_accum_steps=args.grad_accum_steps,
@@ -252,12 +292,15 @@ def main(argv: list[str] | None = None) -> int:
             overrides["dropout"] = args.dropout
 
         if overrides:
+            if args.rope_theta is not None:
+                overrides["rope_theta"] = args.rope_theta
             metadata = load_dataset_metadata(args.token_dir)
             effective_tok = PianoTokenizer(
                 replace(
                     metadata.tokenizer_config,
                     include_section_tokens=use_section_tokens,
                     include_countdown_tokens=use_countdown_tokens,
+                    include_length_tokens=use_length_tokens,
                 )
             )
             model_config = ModelConfig.from_preset(

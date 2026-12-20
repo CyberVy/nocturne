@@ -43,6 +43,7 @@ class GenerationConfig:
     max_consecutive_time_shifts: int | None = None
     style: str = "uncond"
     section: str | None = None
+    length: str | None = None
     auto_ending: bool = False
     target_ending_ratio: float = 0.80
     target_duration_sec: float | None = None
@@ -419,18 +420,21 @@ def _prepare_prompt_batch(
     *,
     style_token_id: int,
     section_token_id: int | None,
+    length_token_id: int | None = None,
     tokenizer: PianoTokenizer,
     num_samples: int,
     vocab_size: int,
     device: torch.device,
 ) -> torch.Tensor:
-    """Normalize prompt tokens into ``[style, (section,) ...]`` prefix layout."""
+    """Normalize prompt tokens into ``[style, (section,) (length,) ...]`` prefix layout."""
     if num_samples < 1:
         raise ValueError(f"num_samples must be >= 1, got {num_samples}")
 
-    prefix_ids = (
-        [style_token_id, section_token_id] if section_token_id is not None else [style_token_id]
-    )
+    prefix_ids = [style_token_id]
+    if section_token_id is not None:
+        prefix_ids.append(section_token_id)
+    if length_token_id is not None:
+        prefix_ids.append(length_token_id)
     if prompt_tokens is None:
         base = torch.tensor([*prefix_ids, tokenizer.bos_id], dtype=torch.long, device=device)
         return base.unsqueeze(0).expand(num_samples, -1).clone()
@@ -459,6 +463,12 @@ def _prepare_prompt_batch(
             if tensor.numel() == 0:
                 raise ValueError(
                     "prompt_tokens must contain at least 1 token after section prefix"
+                )
+        if tokenizer.has_length_tokens and tokenizer.is_length_token(int(tensor[0].item())):
+            tensor = tensor[1:]
+            if tensor.numel() == 0:
+                raise ValueError(
+                    "prompt_tokens must contain at least 1 token after length prefix"
                 )
         body = tensor.unsqueeze(0).expand(num_samples, -1)
     elif tensor.ndim == 2:
@@ -503,6 +513,21 @@ def _prepare_prompt_batch(
             elif bool(starts_with_sec.any().item()):
                 raise ValueError(
                     "2D prompt_tokens must either all start with a section token or none"
+                )
+
+        if tokenizer.has_length_tokens:
+            len_col = body[:, 0]
+            len_end = tokenizer.length_offset + tokenizer.config.num_lengths
+            starts_with_len = (len_col >= tokenizer.length_offset) & (len_col < len_end)
+            if bool(starts_with_len.all().item()):
+                body = body[:, 1:]
+                if body.size(1) == 0:
+                    raise ValueError(
+                        "prompt_tokens must contain at least 1 token after length prefix"
+                    )
+            elif bool(starts_with_len.any().item()):
+                raise ValueError(
+                    "2D prompt_tokens must either all start with a length token or none"
                 )
     else:
         raise ValueError(f"Expected 1D or 2D prompt_tokens, got shape {tuple(tensor.shape)}")
@@ -562,12 +587,22 @@ def generate_tokens(
         raise ValueError(
             f"Tokenizer countdown tokens exceed model vocab_size ({vocab_size})"
         )
+    has_lengths = active_tokenizer.has_length_tokens
+    if has_lengths and (
+        active_tokenizer.length_offset + active_tokenizer.config.num_lengths > vocab_size
+    ):
+        raise ValueError(f"Tokenizer length tokens exceed model vocab_size ({vocab_size})")
     if not has_sections and (
         cfg.section is not None or cfg.auto_ending or cfg.target_duration_sec is not None
     ):
         raise ValueError(
             "Checkpoint tokenizer does not include SECTION_* tokens; "
             "cannot use section, auto_ending, or target_duration_sec conditioning"
+        )
+    if not has_lengths and cfg.length is not None:
+        raise ValueError(
+            "Checkpoint tokenizer does not include LENGTH_* tokens; "
+            "cannot use length conditioning"
         )
 
     style_token_id = active_tokenizer.composer_to_style_token(cfg.style)
@@ -587,12 +622,17 @@ def generate_tokens(
             initial_section = cfg.section
         section_token_id = active_tokenizer.section_to_token(initial_section)
 
-    prefix_len = 2 if has_sections else 1
+    length_token_id: int | None = (
+        active_tokenizer.length_to_token(cfg.length) if has_lengths else None
+    )
+
+    prefix_len = 1 + int(has_sections) + int(has_lengths)
     resolved_device = next(model.parameters()).device if device is None else resolve_device(device)
     sequences = _prepare_prompt_batch(
         prompt_tokens,
         style_token_id=style_token_id,
         section_token_id=section_token_id,
+        length_token_id=length_token_id,
         tokenizer=active_tokenizer,
         num_samples=num_samples,
         vocab_size=vocab_size,
@@ -641,6 +681,13 @@ def generate_tokens(
             range(
                 active_tokenizer.countdown_offset,
                 active_tokenizer.countdown_offset + active_tokenizer.config.num_countdowns,
+            )
+        )
+    if has_lengths:
+        forbidden_ids.extend(
+            range(
+                active_tokenizer.length_offset,
+                active_tokenizer.length_offset + active_tokenizer.config.num_lengths,
             )
         )
     base_forbidden = tuple(dict.fromkeys(forbidden_ids))
