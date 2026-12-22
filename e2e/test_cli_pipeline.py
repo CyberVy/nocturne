@@ -5,7 +5,9 @@ tokenize -> train (300-vocab legacy) -> auto-resume -> export -> vocab-extension
 
 from __future__ import annotations
 
+import csv
 import json
+import random
 import subprocess
 import sys
 from pathlib import Path
@@ -1219,3 +1221,662 @@ def test_dry_anti_loop_breaks_pitch_jitter_loop_cli(tmp_path: Path) -> None:
         "cpu",
     )
     assert "(EOS)" in eos_proc.stdout
+
+
+def _write_rich_piano_midi(
+    path: Path,
+    *,
+    pitches: list[int],
+    step_ms: int = 220,
+    duration_ms: int = 180,
+    leading_silence_ms: int = 0,
+    internal_gap_at: int | None = None,
+    internal_gap_ms: int = 0,
+) -> None:
+    """Write a deterministic 1-tick-per-ms solo-piano MIDI with configurable timing/gaps."""
+    midi = mido.MidiFile(ticks_per_beat=500)
+    track = mido.MidiTrack()
+    midi.tracks.append(track)
+    track.append(mido.MetaMessage("set_tempo", tempo=500_000, time=0))
+
+    inter_gap_ms = max(0, step_ms - duration_ms)
+    for idx, pitch in enumerate(pitches):
+        if idx == 0:
+            onset_delay = leading_silence_ms
+        else:
+            onset_delay = inter_gap_ms
+            if internal_gap_at is not None and idx == internal_gap_at:
+                onset_delay += internal_gap_ms
+        track.append(mido.Message("note_on", note=pitch, velocity=82, time=onset_delay))
+        track.append(mido.Message("note_off", note=pitch, velocity=0, time=duration_ms))
+
+    track.append(mido.MetaMessage("end_of_track", time=0))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    midi.save(str(path))
+
+
+def _random_piano_pitches(
+    seed: int,
+    count: int,
+    low: int = 48,
+    high: int = 79,
+) -> list[int]:
+    rng = random.Random(seed)
+    return [rng.randint(low, high) for _ in range(count)]
+
+
+def test_multi_corpus_prepare_dedup_filter_and_progressive_train_e2e(tmp_path: Path) -> None:
+    """Black-box CLI test for scripts/prepare_corpus.py + progressive-context train/generate:
+    - Synthetic MAESTRO + ATEPP + Aria-MIDI ingestion (zero-padded Aria stems, composer
+      transliteration, ATEPP quality/missing-file/per-composition cap, Aria genre/score filter)
+    - Default quality filters (short notes, short duration, few pitches, silence gap, corrupt MIDI)
+    - Leak-free MAESTRO val/test dedup (exact + offset, near timing, near score, canonical title,
+      train duplicate, while preserving sibling opus works and untouched val/test shards)
+    - Progressive-context Stage 1 -> Stage 2 training (vocab_size=305 LENGTH_*, RoPE scaling,
+      piece_sampling=balanced) and conditioned generation.
+    """
+    # 1) Build synthetic MAESTRO v3.0.0 directory (2 train, 2 validation, 1 test).
+    maestro_root = tmp_path / "maestro"
+    maestro_dir = maestro_root / "maestro-v3.0.0"
+    maestro_dir.mkdir(parents=True)
+
+    maestro_train1_pitches = _random_piano_pitches(101, 160)
+    maestro_train2_pitches = _random_piano_pitches(102, 160)
+    maestro_val1_pitches = _random_piano_pitches(201, 160)
+    maestro_val2_pitches = _random_piano_pitches(202, 160)
+    maestro_test1_pitches = _random_piano_pitches(301, 160)
+
+    maestro_rows = [
+        (
+            "Frédéric Chopin",
+            "Ballade No. 1 in G Minor, Op. 23",
+            "train",
+            2018,
+            "2018/train_chopin.midi",
+            maestro_train1_pitches,
+        ),
+        (
+            "Franz Liszt",
+            "Liebestraum No. 3, S. 541",
+            "train",
+            2018,
+            "2018/train_liszt.midi",
+            maestro_train2_pitches,
+        ),
+        (
+            "Frédéric Chopin",
+            "Nocturne in D-flat Major, Op. 27, No. 2",
+            "validation",
+            2016,
+            "2016/val_chopin_op27_2.midi",
+            maestro_val1_pitches,
+        ),
+        (
+            "Claude Debussy",
+            "Clair de Lune",
+            "validation",
+            2016,
+            "2016/val_debussy.midi",
+            maestro_val2_pitches,
+        ),
+        (
+            "Maurice Ravel",
+            "Jeux d'eau",
+            "test",
+            2015,
+            "2015/test_ravel.midi",
+            maestro_test1_pitches,
+        ),
+    ]
+    with (maestro_dir / "maestro-v3.0.0.csv").open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(
+            [
+                "canonical_composer",
+                "canonical_title",
+                "split",
+                "year",
+                "midi_filename",
+                "audio_filename",
+                "duration",
+            ]
+        )
+        for composer, title, split, year, rel_midi, pitches in maestro_rows:
+            _write_rich_piano_midi(maestro_dir / rel_midi, pitches=pitches)
+            writer.writerow(
+                [composer, title, split, year, rel_midi, rel_midi.replace(".midi", ".wav"), 35.2]
+            )
+
+    # 2) Build synthetic ATEPP v1.2 directory covering transliteration, per-composition cap,
+    #    quality/missing-file filters, corrupt/degenerate MIDIs, and val/test dedup paths.
+    atepp_root = tmp_path / "atepp"
+    atepp_midi_root = atepp_root / "ATEPP-1.2"
+    atepp_midi_root.mkdir(parents=True)
+
+    atepp_specs = [
+        # Accepted: composer transliteration -> COMPOSER_RACHMANINOFF
+        (
+            "perf_rach_1",
+            "comp_rach_1",
+            "Sergei Rachmaninow",
+            "Prelude Op. 23 No. 5",
+            "artist_r1",
+            "high quality",
+            "Rachmaninow/Prelude_Op23_No5/001.mid",
+            lambda p: _write_rich_piano_midi(p, pitches=_random_piano_pitches(401, 160)),
+        ),
+        # Per-composition cap group (--atepp-max-per-composition 2):
+        # keeps artist_b1 (hq) + artist_b2 (hq); drops second artist_b1 and empty-quality artist_b3.
+        (
+            "perf_beet_1",
+            "comp_beet_cap",
+            "Ludwig van Beethoven",
+            "Sonata Op. 13",
+            "artist_b1",
+            "high quality",
+            "Beethoven/Sonata_Op13/001.mid",
+            lambda p: _write_rich_piano_midi(p, pitches=_random_piano_pitches(402, 160)),
+        ),
+        (
+            "perf_beet_2",
+            "comp_beet_cap",
+            "Ludwig van Beethoven",
+            "Sonata Op. 13",
+            "artist_b1",
+            "high quality",
+            "Beethoven/Sonata_Op13/002.mid",
+            lambda p: _write_rich_piano_midi(p, pitches=_random_piano_pitches(403, 160)),
+        ),
+        (
+            "perf_beet_3",
+            "comp_beet_cap",
+            "Ludwig van Beethoven",
+            "Sonata Op. 13",
+            "artist_b2",
+            "high quality",
+            "Beethoven/Sonata_Op13/003.mid",
+            lambda p: _write_rich_piano_midi(p, pitches=_random_piano_pitches(404, 160)),
+        ),
+        (
+            "perf_beet_4",
+            "comp_beet_cap",
+            "Ludwig van Beethoven",
+            "Sonata Op. 13",
+            "artist_b3",
+            "",
+            "Beethoven/Sonata_Op13/004.mid",
+            lambda p: _write_rich_piano_midi(p, pitches=_random_piano_pitches(405, 160)),
+        ),
+        # Dropped by metadata quality filter
+        (
+            "perf_low_q",
+            "comp_low_q",
+            "Wolfgang Amadeus Mozart",
+            "Sonata K. 331",
+            "artist_m1",
+            "low quality",
+            "Mozart/Sonata_K331/001.mid",
+            lambda p: _write_rich_piano_midi(p, pitches=_random_piano_pitches(406, 160)),
+        ),
+        # Dropped as missing file on disk
+        (
+            "perf_missing",
+            "comp_missing",
+            "Johann Sebastian Bach",
+            "Prelude BWV 846",
+            "artist_j1",
+            "high quality",
+            "Bach/BWV846/does_not_exist.mid",
+            None,
+        ),
+        # Dropped by canonical title dedup against MAESTRO validation Chopin Op. 27 No. 2
+        (
+            "perf_title_dup",
+            "comp_chopin_27_2",
+            "Fryderyk Szopen",
+            "Nocturne Op. 27, No. 2",
+            "artist_c1",
+            "high quality",
+            "Chopin/Nocturne_Op27_No2/001.mid",
+            lambda p: _write_rich_piano_midi(p, pitches=_random_piano_pitches(407, 160)),
+        ),
+        # Accepted: sibling opus (Op. 27 No. 1) must NOT be blocked by Op. 27 No. 2
+        (
+            "perf_sibling_ok",
+            "comp_chopin_27_1",
+            "Fryderyk Szopen",
+            "Nocturne Op. 27, No. 1",
+            "artist_c2",
+            "high quality",
+            "Chopin/Nocturne_Op27_No1/001.mid",
+            lambda p: _write_rich_piano_midi(p, pitches=_random_piano_pitches(408, 160)),
+        ),
+        # Dropped by exact content dedup (val_2 pitches + 2.0s leading silence offset)
+        (
+            "perf_exact_dup",
+            "comp_exact_dup",
+            "Johannes Brahms",
+            "Intermezzo Op. 117 No. 1",
+            "artist_br1",
+            "high quality",
+            "Brahms/Intermezzo/001.mid",
+            lambda p: _write_rich_piano_midi(
+                p, pitches=maestro_val2_pitches, leading_silence_ms=2000
+            ),
+        ),
+        # Dropped by near timing shingle dedup (test_1 pitches + 4 extra tail notes)
+        (
+            "perf_timing_dup",
+            "comp_timing_dup",
+            "Robert Schumann",
+            "Kinderszenen Op. 15",
+            "artist_sc1",
+            "high quality",
+            "Schumann/Kinderszenen/001.mid",
+            lambda p: _write_rich_piano_midi(
+                p, pitches=[*maestro_test1_pitches, 60, 62, 64, 67]
+            ),
+        ),
+        # Dropped by corrupt MIDI parse error
+        (
+            "perf_corrupt",
+            "comp_corrupt",
+            "Franz Schubert",
+            "Impromptu D. 899",
+            "artist_sb1",
+            "high quality",
+            "Schubert/Impromptu/corrupt.mid",
+            lambda p: (p.parent.mkdir(parents=True, exist_ok=True), p.write_bytes(b"BAD_MIDI")),
+        ),
+        # Dropped by quality_min_notes (< 80 notes)
+        (
+            "perf_short_notes",
+            "comp_short_notes",
+            "Franz Schubert",
+            "Short Fragment D. 915",
+            "artist_sb2",
+            "high quality",
+            "Schubert/Short/001.mid",
+            lambda p: _write_rich_piano_midi(
+                p, pitches=_random_piano_pitches(409, 15), step_ms=2500, duration_ms=2000
+            ),
+        ),
+        # Dropped by quality_silence_gap (> 12s internal silence gap)
+        (
+            "perf_silent_gap",
+            "comp_silent_gap",
+            "Joseph Haydn",
+            "Sonata Hob. XVI:50",
+            "artist_h1",
+            "high quality",
+            "Haydn/Sonata/001.mid",
+            lambda p: _write_rich_piano_midi(
+                p,
+                pitches=_random_piano_pitches(410, 120),
+                step_ms=300,
+                duration_ms=240,
+                internal_gap_at=60,
+                internal_gap_ms=15_000,
+            ),
+        ),
+    ]
+    with (atepp_root / "ATEPP-metadata-1.2.csv").open(
+        "w", encoding="utf-8", newline=""
+    ) as handle:
+        writer = csv.writer(handle)
+        writer.writerow(
+            [
+                "perf_id",
+                "composition_id",
+                "composer",
+                "track",
+                "artist_id",
+                "quality",
+                "midi_path",
+                "track_duration",
+            ]
+        )
+        for perf_id, comp_id, composer, track, artist_id, quality, rel_midi, writer_fn in (
+            atepp_specs
+        ):
+            if writer_fn is not None:
+                writer_fn(atepp_midi_root / rel_midi)
+            writer.writerow([perf_id, comp_id, composer, track, artist_id, quality, rel_midi, 35.2])
+
+    # 3) Build synthetic Aria-MIDI v1 unique directory with zero-padded 6-digit stems
+    #    mapping to unpadded metadata.json keys + genre/audio_score/quality/dedup cases.
+    aria_root = tmp_path / "aria"
+    aria_nested = aria_root / "aria-midi-v1-unique-ext"
+    aria_data_dir = aria_nested / "data" / "aa"
+    aria_data_dir.mkdir(parents=True)
+
+    aria_metadata = {
+        "31484": {
+            "metadata": {
+                "composer": "rakhmaninov",
+                "genre": "classical",
+                "form": "prelude",
+                "opus": "32",
+                "piece_number": "5",
+                "performer": "aria_p1",
+            },
+            "audio_scores": {"0": 0.96},
+        },
+        "42": {
+            "metadata": {
+                "composer": "unknown_composer",
+                "genre": "classical",
+                "form": "etude",
+                "performer": "aria_p2",
+            },
+            "audio_scores": {"1": 0.94},
+        },
+        "100": {
+            "metadata": {"composer": "mozart", "genre": "jazz"},
+            "audio_scores": {"0": 0.98},
+        },
+        "101": {
+            "metadata": {"composer": "bach", "genre": "classical"},
+            "audio_scores": {"0": 0.72},
+        },
+        "102": {
+            "metadata": {"composer": "grieg", "genre": "classical"},
+            "audio_scores": {"0": 0.95},
+        },
+        "103": {
+            "metadata": {"composer": "scarlatti", "genre": "classical"},
+            "audio_scores": {"0": 0.97},
+        },
+        "104": {
+            "metadata": {"composer": "schumann", "genre": "classical"},
+            "audio_scores": {"0": 0.95},
+        },
+        "105": {
+            "metadata": {"composer": "brahms", "genre": "classical"},
+            "audio_scores": {"0": 0.95},
+        },
+    }
+    (aria_nested / "metadata.json").write_text(
+        json.dumps(aria_metadata, indent=2), encoding="utf-8"
+    )
+
+    # Accepted: zero-padded stem 031484_0 -> key "31484", rakhmaninov -> COMPOSER_RACHMANINOFF
+    _write_rich_piano_midi(
+        aria_data_dir / "031484_0.mid", pitches=_random_piano_pitches(501, 160)
+    )
+    # Accepted: zero-padded stem 000042_1 -> key "42" segment "1" -> COMPOSER_OTHER
+    _write_rich_piano_midi(
+        aria_data_dir / "000042_1.mid", pitches=_random_piano_pitches(502, 160)
+    )
+    # Dropped: non-classical genre
+    _write_rich_piano_midi(
+        aria_data_dir / "000100_0.mid", pitches=_random_piano_pitches(503, 160)
+    )
+    # Dropped: low audio_score (0.72 < 0.90)
+    _write_rich_piano_midi(
+        aria_data_dir / "000101_0.mid", pitches=_random_piano_pitches(504, 160)
+    )
+    # Dropped: near score pitch-shingle dedup against val_2 (1.6x tempo stretch defeats timing)
+    _write_rich_piano_midi(
+        aria_data_dir / "000102_0.mid",
+        pitches=maestro_val2_pitches,
+        step_ms=352,
+        duration_ms=280,
+    )
+    # Dropped: train-vs-train exact duplicate of maestro_train_1
+    _write_rich_piano_midi(aria_data_dir / "000103_0.mid", pitches=maestro_train1_pitches)
+    # Dropped: quality_min_duration (90 notes packed into ~10.8s < 30.0s)
+    _write_rich_piano_midi(
+        aria_data_dir / "000104_0.mid",
+        pitches=_random_piano_pitches(505, 90),
+        step_ms=120,
+        duration_ms=100,
+    )
+    # Dropped: quality_min_unique_pitches (only 4 unique pitches < 12)
+    _write_rich_piano_midi(
+        aria_data_dir / "000105_0.mid",
+        pitches=[60, 62, 64, 67] * 25,
+        step_ms=340,
+        duration_ms=260,
+    )
+
+    # 4) Run scripts/prepare_corpus.py end-to-end with default quality thresholds & strict dedup.
+    token_dir = tmp_path / "tokens_multi"
+    prep_proc = _run_cli(
+        "scripts/prepare_corpus.py",
+        "--maestro-dir",
+        str(maestro_root),
+        "--atepp-dir",
+        str(atepp_root),
+        "--aria-dir",
+        str(aria_root),
+        "--output-dir",
+        str(token_dir),
+        "--atepp-max-per-composition",
+        "2",
+        "--workers",
+        "2",
+        "--chunksize",
+        "4",
+    )
+    assert "Multi-Corpus Summary" in prep_proc.stdout
+
+    # Verify standard v2 uint16 shard layout and 305-token LENGTH_* tokenizer metadata.
+    for split in ("train", "validation", "test"):
+        assert (token_dir / f"{split}.tokens.npy").is_file()
+        assert (token_dir / f"{split}.offsets.npy").is_file()
+        assert (token_dir / f"{split}.styles.npy").is_file()
+
+    meta = json.loads((token_dir / "metadata.json").read_text(encoding="utf-8"))
+    assert meta["format_version"] == "v2"
+    assert meta["vocab_size"] == 305
+    assert meta["tokenizer_config"]["include_section_tokens"] is False
+    assert meta["tokenizer_config"]["include_countdown_tokens"] is False
+    assert meta["tokenizer_config"]["include_length_tokens"] is True
+
+    # Verify untouched MAESTRO validation/test benchmarks and merged train count/styles.
+    assert meta["splits"]["validation"]["num_sequences"] == 2
+    assert meta["splits"]["test"]["num_sequences"] == 1
+    assert meta["splits"]["train"]["num_sequences"] == 8
+    assert meta["splits"]["train"]["style_counts"] == {
+        "COMPOSER_CHOPIN": 2,
+        "COMPOSER_LISZT": 1,
+        "COMPOSER_BEETHOVEN": 2,
+        "COMPOSER_RACHMANINOFF": 2,
+        "COMPOSER_OTHER": 1,
+    }
+
+    # Verify corpus_report.json conservation, source stats, quality drops, and all dedup paths.
+    report_path = token_dir / "corpus_report.json"
+    assert report_path.is_file()
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["tokenizer"]["vocab_size"] == 305
+
+    by_source = report["splits"]["train"]["by_source"]
+    assert by_source["maestro"]["scanned"] == 2
+    assert by_source["maestro"]["accepted"] == 2
+    assert by_source["maestro"]["dropped"] == 0
+    assert by_source["atepp"]["scanned"] == 14
+    assert by_source["atepp"]["accepted"] == 4
+    assert by_source["atepp"]["dropped"] == 10
+    assert by_source["aria"]["scanned"] == 8
+    assert by_source["aria"]["accepted"] == 2
+    assert by_source["aria"]["dropped"] == 6
+    for src_stats in by_source.values():
+        assert src_stats["scanned"] == src_stats["accepted"] + src_stats["dropped"]
+
+    drop_reasons = report["drop_reasons"]
+    assert drop_reasons["atepp_composition_cap"] == 2
+    assert drop_reasons["atepp_quality:low_quality"] == 1
+    assert drop_reasons["atepp_missing_file"] == 1
+    assert drop_reasons["aria_non_classical"] == 1
+    assert drop_reasons["aria_low_audio_score"] == 1
+    assert drop_reasons["midi_parse_error"] == 1
+    assert drop_reasons["quality_min_notes"] == 1
+    assert drop_reasons["quality_min_duration"] == 1
+    assert drop_reasons["quality_min_unique_pitches"] == 1
+    assert drop_reasons["quality_silence_gap"] == 1
+
+    dedup = report["dedup_summary"]
+    assert dedup["mode"] == "strict"
+    assert dedup["ref_val_test_count"] == 3
+    assert dedup["exact_content_drops"] == 1
+    assert dedup["near_timing_drops"] == 1
+    assert dedup["near_score_drops"] == 1
+    assert dedup["canonical_title_drops"] == 1
+    assert dedup["train_duplicate_drops"] == 1
+    assert len(dedup["sample_matches"]) == 4
+
+    # 5) Progressive-context training compatibility on tokens_multi shards:
+    #    Stage 1 (ctx=64, theta=50k, vocab=305 LENGTH_*, balanced sampling)
+    #    -> Stage 2 (ctx=128, theta=300k RoPE extension) -> conditioned generation.
+    stage1_dir = tmp_path / "ckpt_multi_stage1"
+    stage1_proc = _run_cli(
+        "scripts/train.py",
+        "--token-dir",
+        str(token_dir),
+        "--output-dir",
+        str(stage1_dir),
+        "--preset",
+        "small",
+        "--d-model",
+        "64",
+        "--n-heads",
+        "4",
+        "--n-layers",
+        "2",
+        "--d-ff",
+        "128",
+        "--context-length",
+        "64",
+        "--rope-theta",
+        "50000",
+        "--no-section-tokens",
+        "--no-countdown-tokens",
+        "--use-length-tokens",
+        "--length-dropout-prob",
+        "0.15",
+        "--piece-sampling",
+        "balanced",
+        "--random-crop",
+        "--bos-sample-prob",
+        "0.15",
+        "--eos-sample-prob",
+        "0.15",
+        "--batch-size",
+        "2",
+        "--grad-accum-steps",
+        "1",
+        "--max-steps",
+        "2",
+        "--warmup-steps",
+        "1",
+        "--eval-interval",
+        "2",
+        "--eval-max-batches",
+        "2",
+        "--save-interval",
+        "2",
+        "--log-interval",
+        "1",
+        "--num-workers",
+        "0",
+        "--precision",
+        "fp32",
+        "--device",
+        "cpu",
+    )
+    assert "sampling=balanced" in stage1_proc.stdout
+    assert "final_step=2" in stage1_proc.stdout
+    stage1_inf = stage1_dir / "best_inference.pt"
+    assert stage1_inf.is_file()
+    s1_payload = torch.load(stage1_inf, map_location="cpu", weights_only=False)
+    assert s1_payload["model_config"]["vocab_size"] == 305
+    assert s1_payload["model_config"]["max_seq_len"] == 64
+    assert s1_payload["model_config"]["rope_theta"] == 50000.0
+    assert s1_payload["tokenizer_config"]["include_length_tokens"] is True
+    assert s1_payload["tokenizer_config"]["include_section_tokens"] is False
+    assert s1_payload["tokenizer_config"]["include_countdown_tokens"] is False
+
+    stage2_dir = tmp_path / "ckpt_multi_stage2"
+    stage2_proc = _run_cli(
+        "scripts/train.py",
+        "--token-dir",
+        str(token_dir),
+        "--output-dir",
+        str(stage2_dir),
+        "--init-from",
+        str(stage1_inf),
+        "--context-length",
+        "128",
+        "--rope-theta",
+        "300000",
+        "--no-section-tokens",
+        "--no-countdown-tokens",
+        "--use-length-tokens",
+        "--piece-sampling",
+        "balanced",
+        "--random-crop",
+        "--bos-sample-prob",
+        "0.15",
+        "--eos-sample-prob",
+        "0.15",
+        "--batch-size",
+        "2",
+        "--grad-accum-steps",
+        "1",
+        "--max-steps",
+        "2",
+        "--warmup-steps",
+        "1",
+        "--eval-interval",
+        "2",
+        "--eval-max-batches",
+        "2",
+        "--save-interval",
+        "2",
+        "--log-interval",
+        "1",
+        "--num-workers",
+        "0",
+        "--precision",
+        "fp32",
+        "--device",
+        "cpu",
+    )
+    assert "max_seq_len=64->128" in stage2_proc.stdout
+    assert "rope_theta=50000->300000" in stage2_proc.stdout
+    assert "sampling=balanced" in stage2_proc.stdout
+    assert "final_step=2" in stage2_proc.stdout
+    stage2_inf = stage2_dir / "best_inference.pt"
+    assert stage2_inf.is_file()
+    s2_payload = torch.load(stage2_inf, map_location="cpu", weights_only=False)
+    assert s2_payload["model_config"]["vocab_size"] == 305
+    assert s2_payload["model_config"]["max_seq_len"] == 128
+    assert s2_payload["model_config"]["rope_theta"] == 300000.0
+
+    # Verify generation works cleanly from the multi-corpus progressive-context checkpoint.
+    gen_mid = tmp_path / "multi_corpus_rachmaninoff.mid"
+    gen_proc = _run_cli(
+        "scripts/generate.py",
+        "--checkpoint",
+        str(stage2_inf),
+        "--output",
+        str(gen_mid),
+        "--style",
+        "rachmaninoff",
+        "--length",
+        "short",
+        "--cfg-scale",
+        "1.4",
+        "--max-new-tokens",
+        "24",
+        "--no-eos",
+        "--seed",
+        "13",
+        "--device",
+        "cpu",
+    )
+    assert "style=COMPOSER_RACHMANINOFF" in gen_proc.stdout
+    assert "length=LENGTH_SHORT" in gen_proc.stdout
+    _assert_valid_midi(gen_mid)
