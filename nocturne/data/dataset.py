@@ -1,4 +1,4 @@
-"""Compact uint16 v2 token shard storage and PyTorch causal sequence Dataset."""
+"""Compact uint16 v3 token shard storage and PyTorch causal sequence Dataset."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from torch.utils.data import Dataset
 from nocturne.data.maestro import VALID_SPLITS
 from nocturne.tokenizer import PianoTokenizer, TokenizerConfig
 
-SHARD_FORMAT_VERSION = "v2"
+SHARD_FORMAT_VERSION = "v3"
 SHARD_METADATA_FILENAME = "metadata.json"
 UINT16_MAX = int(np.iinfo(np.uint16).max)
 
@@ -95,7 +95,7 @@ class TokenDatasetMetadata:
 
 @dataclass(frozen=True)
 class TokenShard:
-    """Loaded memory-mapped v2 token shard for a single dataset split."""
+    """Loaded memory-mapped v3 token shard for a single dataset split."""
 
     split: str
     tokens: np.ndarray
@@ -226,7 +226,7 @@ def load_dataset_metadata(token_dir: str | Path) -> TokenDatasetMetadata:
 
 
 def load_token_shard(token_dir: str | Path, split: str) -> TokenShard:
-    """Load and validate a v2 memory-mapped token shard for ``split``."""
+    """Load and validate a v3 memory-mapped token shard for ``split``."""
     if split not in VALID_SPLITS:
         raise ValueError(f"Invalid split '{split}'; expected one of {VALID_SPLITS}")
 
@@ -368,16 +368,19 @@ def time_stretch_tokens(
 
     ts_offset = tokenizer.time_shift_offset
     pedal_off = tokenizer.pedal_off_id
-    max_steps = tokenizer.config.num_time_shifts
+    ts_bins_ms = tokenizer.time_shift_bins_ms
+    max_shift_ms = ts_bins_ms[-1]
+    max_ts_token_id = ts_offset + len(ts_bins_ms) - 1
+    split_threshold_ms = max_shift_ms + ts_bins_ms[0] / 2.0
     ts_mask = (result >= ts_offset) & (result < pedal_off)
     if not np.any(ts_mask):
         return result
 
     has_consecutive_ts = bool(np.any(ts_mask[:-1] & ts_mask[1:]))
-    max_ts_steps = int(result[ts_mask].max() - ts_offset + 1)
-    if not has_consecutive_ts and round(max_ts_steps * scale) <= max_steps:
+    max_single_ms = ts_bins_ms[int(result[ts_mask].max()) - ts_offset]
+    if not has_consecutive_ts and (max_single_ms * scale) < split_threshold_ms:
         ts_lut = np.array(
-            [ts_offset + max(1, round(step * scale)) - 1 for step in range(1, max_steps + 1)],
+            [ts_offset + tokenizer.time_shift_ms_to_bin(ms * scale) for ms in ts_bins_ms],
             dtype=np.int64,
         )
         result[ts_mask] = ts_lut[result[ts_mask] - ts_offset]
@@ -388,90 +391,33 @@ def time_stretch_tokens(
     idx = 0
     while idx < n:
         if ts_mask[idx]:
-            total_steps = 0
+            total_ms = 0
             while idx < n and ts_mask[idx]:
-                total_steps += int(result[idx] - ts_offset) + 1
+                total_ms += ts_bins_ms[int(result[idx]) - ts_offset]
                 idx += 1
-            remaining = max(1, round(total_steps * scale))
-            while remaining > 0:
-                chunk = min(remaining, max_steps)
-                out.append(ts_offset + chunk - 1)
-                remaining -= chunk
+            remaining_ms = total_ms * scale
+            while remaining_ms >= split_threshold_ms:
+                out.append(max_ts_token_id)
+                remaining_ms -= max_shift_ms
+            out.append(ts_offset + tokenizer.time_shift_ms_to_bin(remaining_ms))
         else:
             out.append(int(result[idx]))
             idx += 1
     return np.asarray(out, dtype=np.int64)
 
 
-def inject_countdown_tokens(
-    music_slice: np.ndarray,
-    tokenizer: PianoTokenizer,
-) -> np.ndarray:
-    """Insert inline COUNTDOWN_30S/15S/5S cues into an EOS-terminated token slice.
-
-    Computes exact remaining musical milliseconds before EOS from ``TIME_SHIFT`` tokens
-    and inserts each countdown cue once at the earliest onset crossing ``<= 30s / 15s / 5s``
-    remaining (skipping any threshold larger than the slice's total duration).
-    """
-    if not tokenizer.has_countdown_tokens or music_slice.size == 0:
-        return music_slice
-    if int(music_slice[-1]) != tokenizer.eos_id:
-        return music_slice
-
-    ts_start = tokenizer.time_shift_offset
-    ts_end = tokenizer.pedal_off_id
-    step_ms = tokenizer.config.time_step_ms
-    schedule = tokenizer.countdown_schedule_ms
-
-    ts_mask = (music_slice >= ts_start) & (music_slice < ts_end)
-    if not np.any(ts_mask):
-        return music_slice
-
-    total_ms = int(np.sum((music_slice[ts_mask] - ts_start + 1) * step_ms))
-    next_idx = 0
-    while next_idx < len(schedule) and total_ms < schedule[next_idx][1]:
-        next_idx += 1
-    if next_idx >= len(schedule):
-        return music_slice
-
-    out: list[int] = []
-    remaining_ms = total_ms
-    start_pos = 0
-    if int(music_slice[0]) == tokenizer.bos_id:
-        out.append(int(music_slice[0]))
-        start_pos = 1
-
-    while next_idx < len(schedule) and remaining_ms <= schedule[next_idx][1]:
-        out.append(schedule[next_idx][0])
-        next_idx += 1
-
-    for tok in music_slice[start_pos:]:
-        tok_int = int(tok)
-        out.append(tok_int)
-        if ts_start <= tok_int < ts_end:
-            remaining_ms -= (tok_int - ts_start + 1) * step_ms
-            while next_idx < len(schedule) and remaining_ms <= schedule[next_idx][1]:
-                out.append(schedule[next_idx][0])
-                next_idx += 1
-
-    return np.asarray(out, dtype=np.int64)
-
-
 class PianoSequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
-    """Memory-mapped PyTorch causal LM dataset over v2 tokenized piano sequences.
+    """Memory-mapped PyTorch causal LM dataset over v3 tokenized piano sequences.
 
-    When ``use_section_tokens=True`` (default), each item returns ``(input_ids, target_ids)``
-    of shape ``(context_length,)`` with a 2-token conditioning prefix
-    ``[STYLE_TOKEN, SECTION_TOKEN, *music_slice]`` (with ``target_ids[0] = PAD_TOKEN_ID`` so
-    loss is evaluated purely on music tokens). When ``use_countdown_tokens=True``, EOS-ending
-    windows additionally receive inline ``COUNTDOWN_30S/15S/5S`` cues whose target positions
-    are masked to ``PAD_TOKEN_ID`` so the model never predicts conductor cues. When
-    ``use_section_tokens=False``, falls back to the legacy 1-token ``[STYLE_TOKEN, *music_slice]``
-    layout.
+    Each item returns ``(input_ids, target_ids)`` of shape ``(context_length,)`` with a
+    conditioning prefix ``[STYLE_TOKEN, (LENGTH_TOKEN,) *music_slice]`` (defaulting to
+    ``use_length_tokens=True``). Prefix target positions ``target_ids[:prefix_len - 1]`` are
+    masked to ``PAD_TOKEN_ID`` so loss is evaluated strictly on music tokens.
 
-    All stochastic augmentations (pitch transposition, time-stretch, style/section/countdown
-    dropout, random-offset cropping, and EOS tail oversampling) are strictly disabled on
-    ``"validation"`` and ``"test"`` splits (and whenever ``augment=False``).
+    All stochastic augmentations (pitch transposition, time-stretch, style/length dropout,
+    random-offset cropping, EOS tail oversampling, piece balancing, and composer-balanced
+    sampling) are strictly disabled on ``"validation"`` and ``"test"`` splits (and whenever
+    ``augment=False``).
     """
 
     def __init__(
@@ -483,32 +429,33 @@ class PianoSequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         pitch_shift_range: int = 0,
         time_stretch_range: float = 0.0,
         style_dropout_prob: float = 0.15,
-        section_dropout_prob: float = 0.15,
-        countdown_dropout_prob: float = 0.15,
         length_dropout_prob: float = 0.15,
         seed: int | None = None,
         random_crop: bool = False,
         bos_sample_prob: float = 0.0,
         eos_sample_prob: float = 0.15,
         piece_sampling: str = "chunk",
+        composer_sampling: str = "natural",
+        max_uncond_style_share: float = 0.25,
         max_piece_tokens: int | None = None,
-        use_section_tokens: bool = True,
-        use_countdown_tokens: bool | None = None,
-        use_length_tokens: bool = False,
+        use_length_tokens: bool = True,
         augment: bool | None = None,
     ) -> None:
         if split not in VALID_SPLITS:
             raise ValueError(f"Invalid split '{split}'; expected one of {VALID_SPLITS}")
-        resolved_use_countdown = (
-            bool(use_section_tokens) if use_countdown_tokens is None else bool(use_countdown_tokens)
-        )
-        if resolved_use_countdown and not use_section_tokens:
-            raise ValueError("use_countdown_tokens=True requires use_section_tokens=True")
         if piece_sampling not in ("chunk", "balanced"):
             raise ValueError(
                 f"piece_sampling must be 'chunk' or 'balanced', got '{piece_sampling}'"
             )
-        prefix_len = 1 + int(bool(use_section_tokens)) + int(bool(use_length_tokens))
+        if composer_sampling not in ("natural", "balanced"):
+            raise ValueError(
+                f"composer_sampling must be 'natural' or 'balanced', got '{composer_sampling}'"
+            )
+        if not (0.0 < max_uncond_style_share <= 1.0):
+            raise ValueError(
+                f"max_uncond_style_share must be in (0.0, 1.0], got {max_uncond_style_share}"
+            )
+        prefix_len = 1 + int(bool(use_length_tokens))
         if context_length < prefix_len:
             raise ValueError(f"context_length must be >= {prefix_len}, got {context_length}")
         if stride is not None and stride < 1:
@@ -519,14 +466,6 @@ class PianoSequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
             raise ValueError(f"time_stretch_range must be in [0.0, 0.5), got {time_stretch_range}")
         if not (0.0 <= style_dropout_prob <= 1.0):
             raise ValueError(f"style_dropout_prob must be in [0.0, 1.0], got {style_dropout_prob}")
-        if not (0.0 <= section_dropout_prob <= 1.0):
-            raise ValueError(
-                f"section_dropout_prob must be in [0.0, 1.0], got {section_dropout_prob}"
-            )
-        if not (0.0 <= countdown_dropout_prob <= 1.0):
-            raise ValueError(
-                f"countdown_dropout_prob must be in [0.0, 1.0], got {countdown_dropout_prob}"
-            )
         if not (0.0 <= length_dropout_prob <= 1.0):
             raise ValueError(
                 f"length_dropout_prob must be in [0.0, 1.0], got {length_dropout_prob}"
@@ -548,8 +487,6 @@ class PianoSequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         self.token_dir = Path(token_dir)
         self.split = split
         self.context_length = context_length
-        self.use_section_tokens = bool(use_section_tokens)
-        self.use_countdown_tokens = resolved_use_countdown
         self.use_length_tokens = bool(use_length_tokens)
         self._prefix_len = prefix_len
         self._max_music_len = context_length - (prefix_len - 1)
@@ -563,16 +500,12 @@ class PianoSequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         self.pitch_shift_range = pitch_shift_range if self.augment else 0
         self.time_stretch_range = float(time_stretch_range) if self.augment else 0.0
         self.style_dropout_prob = float(style_dropout_prob) if self.augment else 0.0
-        self.section_dropout_prob = (
-            float(section_dropout_prob) if (self.augment and self.use_section_tokens) else 0.0
-        )
-        self.countdown_dropout_prob = (
-            float(countdown_dropout_prob) if (self.augment and self.use_countdown_tokens) else 0.0
-        )
         self.length_dropout_prob = (
             float(length_dropout_prob) if (self.augment and self.use_length_tokens) else 0.0
         )
         self.piece_sampling = piece_sampling if self.augment else "chunk"
+        self.composer_sampling = composer_sampling if self.augment else "natural"
+        self.max_uncond_style_share = float(max_uncond_style_share)
         self.random_crop = bool(random_crop) if self.augment else False
         self.bos_sample_prob = (
             float(bos_sample_prob) if (self.augment and self.random_crop) else 0.0
@@ -586,8 +519,6 @@ class PianoSequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         self.split_stats = self.metadata.splits[split]
         self.tokenizer_config = replace(
             self.shard.tokenizer_config,
-            include_section_tokens=self.use_section_tokens,
-            include_countdown_tokens=self.use_countdown_tokens,
             include_length_tokens=self.use_length_tokens,
         )
         self.tokenizer = PianoTokenizer(self.tokenizer_config)
@@ -607,18 +538,73 @@ class PianoSequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
     def _compute_piece_durations_ms(self) -> np.ndarray:
         offsets = self.shard.offsets
         num_sequences = len(offsets) - 1
-        ts_start = self.tokenizer.time_shift_offset
-        ts_end = self.tokenizer.pedal_off_id
-        step_ms = self.tokenizer.config.time_step_ms
+        if num_sequences == 0:
+            return np.empty(0, dtype=np.int64)
+
+        lengths = offsets[1:] - offsets[:-1]
+        non_empty = lengths > 0
         durations = np.zeros(num_sequences, dtype=np.int64)
-        for seq_idx in range(num_sequences):
-            seq = self.shard.tokens[int(offsets[seq_idx]) : int(offsets[seq_idx + 1])]
-            ts_mask = (seq >= ts_start) & (seq < ts_end)
-            if np.any(ts_mask):
-                durations[seq_idx] = int(
-                    np.sum((seq[ts_mask].astype(np.int64) - ts_start + 1) * step_ms)
-                )
+        if not np.any(non_empty):
+            return durations
+
+        ts_bins = self.tokenizer.time_shift_bins_ms
+        ts_start = self.tokenizer.time_shift_offset
+        lut_size = max(self.tokenizer.vocab_size, self.metadata.vocab_size)
+        lut_dtype = np.uint16 if max(ts_bins) <= UINT16_MAX else np.int64
+        ts_lut = np.zeros(lut_size, dtype=lut_dtype)
+        ts_lut[ts_start : ts_start + len(ts_bins)] = ts_bins
+
+        token_ms = ts_lut[self.shard.tokens]
+        durations[non_empty] = np.add.reduceat(
+            token_ms,
+            offsets[:-1][non_empty],
+            dtype=np.int64,
+        )
         return durations
+
+    def _balance_chunk_index_by_composer(self, chunks: np.ndarray) -> np.ndarray:
+        """Equalize present named composers while keeping all STYLE_UNCOND chunks bounded.
+
+        Deterministic across all DDP ranks and preserves every real chunk (never drops data).
+        """
+        if chunks.size == 0:
+            return chunks
+
+        uncond_rows: list[int] = []
+        named_groups: dict[int, list[int]] = {}
+        styles = self.shard.styles
+        for row_idx in range(len(chunks)):
+            style_id = int(styles[int(chunks[row_idx, 0])])
+            if self.tokenizer.is_named_composer_token(style_id):
+                named_groups.setdefault(style_id, []).append(row_idx)
+            else:
+                uncond_rows.append(row_idx)
+
+        num_present_named = len(named_groups)
+        if num_present_named == 0:
+            return chunks
+
+        max_named_chunks = max(len(rows) for rows in named_groups.values())
+        target_per_named = max_named_chunks
+        uncond_count = len(uncond_rows)
+        if uncond_count > 0 and self.max_uncond_style_share < 1.0:
+            min_for_uncond_cap = math.ceil(
+                uncond_count
+                * (1.0 - self.max_uncond_style_share)
+                / (self.max_uncond_style_share * num_present_named)
+            )
+            target_per_named = max(target_per_named, min_for_uncond_cap)
+
+        balanced_rows: list[int] = list(uncond_rows)
+        for style_id in sorted(named_groups):
+            rows = named_groups[style_id]
+            full_repeats, remainder = divmod(target_per_named, len(rows))
+            balanced_rows.extend(rows * full_repeats)
+            if remainder > 0:
+                step = len(rows) / float(remainder)
+                balanced_rows.extend(rows[int(i * step)] for i in range(remainder))
+
+        return chunks[np.asarray(balanced_rows, dtype=np.int64)]
 
     def _build_chunk_index(self) -> np.ndarray:
         chunks: list[tuple[int, int]] = []
@@ -654,7 +640,10 @@ class PianoSequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         self._included_sequences = included
         if not chunks:
             return np.empty((0, 2), dtype=np.int64)
-        return np.asarray(chunks, dtype=np.int64)
+        chunk_arr = np.asarray(chunks, dtype=np.int64)
+        if self.composer_sampling == "balanced":
+            chunk_arr = self._balance_chunk_index_by_composer(chunk_arr)
+        return chunk_arr
 
     @property
     def num_sequences(self) -> int:
@@ -739,17 +728,6 @@ class PianoSequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
                 else:
                     music_slice = music_slice[:max_music_len]
 
-        if self.use_countdown_tokens and rel_end >= seq_len:
-            inject_cd = True
-            if self.countdown_dropout_prob > 0.0:
-                u_cd = float(torch.rand((1,), generator=self._rng).item())
-                if u_cd < self.countdown_dropout_prob:
-                    inject_cd = False
-            if inject_cd:
-                music_slice = inject_countdown_tokens(music_slice, self.tokenizer)
-                if music_slice.size > max_music_len:
-                    music_slice = music_slice[-max_music_len:]
-
         style_token = int(self.shard.styles[seq_idx])
         if self.style_dropout_prob > 0.0:
             u_style = float(torch.rand((1,), generator=self._rng).item())
@@ -757,17 +735,6 @@ class PianoSequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
                 style_token = self.tokenizer.style_uncond_id
 
         prefix_tokens: list[int] = [style_token]
-        if self.use_section_tokens:
-            section_token = self.tokenizer.section_token_for_window(
-                start, rel_end, seq_len, eos_anchored=eos_anchored
-            )
-            if self.section_dropout_prob > 0.0:
-                u_sec = float(torch.rand((1,), generator=self._rng).item())
-                if u_sec < self.section_dropout_prob:
-                    assert self.tokenizer.section_unspec_id is not None
-                    section_token = self.tokenizer.section_unspec_id
-            prefix_tokens.append(section_token)
-
         if self.use_length_tokens:
             assert self._piece_durations_ms is not None
             scaled_duration_ms = float(self._piece_durations_ms[seq_idx]) * time_scale
@@ -795,9 +762,5 @@ class PianoSequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         # Never penalize predicting conditioning prefix tokens; compute loss strictly on music.
         if prefix_len > 1:
             target_ids[: prefix_len - 1] = self.tokenizer.pad_id
-        if self.use_countdown_tokens:
-            cd_start = self.tokenizer.countdown_offset
-            cd_end = cd_start + self.tokenizer.config.num_countdowns
-            target_ids[(target_ids >= cd_start) & (target_ids < cd_end)] = self.tokenizer.pad_id
 
         return input_ids, target_ids

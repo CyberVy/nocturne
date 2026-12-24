@@ -1,26 +1,17 @@
-"""Transparent solo-piano MIDI event tokenizer (v2 Duration + Style + Section + Countdown).
+"""Transparent solo-piano MIDI event tokenizer (v3 Compact Vocabulary + Top-80 Composers).
 
-Token layout (default config, vocab_size = 308; legacy 305 without countdowns, 300 without sections):
+Token layout (default config, vocab_size = 262; 257 when include_length_tokens=False):
   - Special tokens (3): PAD=0, BOS=1, EOS=2
-  - Style / Composer control tokens (11): STYLE_UNCOND, COMPOSER_CHOPIN,
-    COMPOSER_LISZT, COMPOSER_DEBUSSY, COMPOSER_RACHMANINOFF, COMPOSER_BEETHOVEN,
-    COMPOSER_BACH, COMPOSER_SCHUBERT, COMPOSER_SCHUMANN, COMPOSER_MOZART,
-    COMPOSER_OTHER
-  - NOTE_ON (88): MIDI pitches 21..108 (A0..C8)
-  - DURATION (64): strictly increasing non-linear bins covering 20ms..4000ms
-  - VELOCITY (32): quantized dynamics bins covering MIDI velocity 1..127
-  - TIME_SHIFT (100): 10ms..1000ms in 10ms steps
-  - PEDAL (2): PEDAL_OFF, PEDAL_ON for sustain pedal (CC64)
-  - Section / Progress control tokens (5, appended at IDs 300..304):
-    SECTION_UNSPEC, SECTION_OPENING, SECTION_DEVELOPMENT, SECTION_RECAP,
-    SECTION_ENDING (preserving IDs 0..299 bit-identically for warm-start)
-  - Conductor Countdown cues (3, appended at IDs 305..307):
-    COUNTDOWN_30S, COUNTDOWN_15S, COUNTDOWN_5S (preserving IDs 0..304
-    bit-identically for zero-re-tokenization warm-start)
-  - Optional static global Length-bucket control tokens (5, appended after
-    countdown/section/pedal when include_length_tokens=True):
-    LENGTH_UNSPEC, LENGTH_SHORT (<3m), LENGTH_MEDIUM (3-6m), LENGTH_LONG (6-10m),
-    LENGTH_EPIC (>=10m)
+  - Style / Composer control tokens (81, IDs 3..83): STYLE_UNCOND (ID 3) +
+    Top-80 canonical piano composers (COMPOSER_BACH..COMPOSER_YOSHIMATSU, IDs 4..83)
+  - NOTE_ON (88, IDs 84..171): MIDI pitches 21..108 (A0..C8)
+  - DURATION (32, IDs 172..203): log-snapped 10ms-grid bins covering 20ms..4000ms
+  - VELOCITY (16, IDs 204..219): evenly spaced centers across MIDI velocity 16..112
+  - TIME_SHIFT (35, IDs 220..254): piecewise 10ms-grid bins covering 10ms..2000ms
+  - PEDAL (2, IDs 255..256): PEDAL_OFF, PEDAL_ON for sustain pedal (CC64)
+  - Optional static global Length-bucket control tokens (5, IDs 257..261 when
+    include_length_tokens=True): LENGTH_UNSPEC, LENGTH_SHORT (<3m),
+    LENGTH_MEDIUM (3-6m), LENGTH_LONG (6-10m), LENGTH_EPIC (>=10m)
 """
 
 from __future__ import annotations
@@ -36,7 +27,7 @@ from typing import Any
 
 import mido
 
-TOKENIZER_VERSION = "v2"
+TOKENIZER_VERSION = "v3"
 PIANO_MIN_PITCH = 21
 PIANO_MAX_PITCH = 108
 SUSTAIN_CC = 64
@@ -46,61 +37,139 @@ BOS_TOKEN_ID = 1
 EOS_TOKEN_ID = 2
 NUM_SPECIAL_TOKENS = 3
 
-STYLE_TOKEN_NAMES: tuple[str, ...] = (
-    "STYLE_UNCOND",
-    "COMPOSER_CHOPIN",
-    "COMPOSER_LISZT",
-    "COMPOSER_DEBUSSY",
-    "COMPOSER_RACHMANINOFF",
-    "COMPOSER_BEETHOVEN",
+# Top-80 canonical piano composers ranked across MAESTRO + ATEPP + Aria-MIDI (excluding Yaskawa).
+COMPOSER_TOKEN_NAMES: tuple[str, ...] = (
     "COMPOSER_BACH",
+    "COMPOSER_BEETHOVEN",
+    "COMPOSER_CHOPIN",
     "COMPOSER_SCHUBERT",
+    "COMPOSER_LISZT",
+    "COMPOSER_CZERNY",
     "COMPOSER_SCHUMANN",
     "COMPOSER_MOZART",
-    "COMPOSER_OTHER",
+    "COMPOSER_SATIE",
+    "COMPOSER_SCARLATTI",
+    "COMPOSER_SCRIABIN",
+    "COMPOSER_RACHMANINOFF",
+    "COMPOSER_HAYDN",
+    "COMPOSER_TCHAIKOVSKY",
+    "COMPOSER_DEBUSSY",
+    "COMPOSER_BRAHMS",
+    "COMPOSER_PROKOFIEV",
+    "COMPOSER_BARTOK",
+    "COMPOSER_GRIEG",
+    "COMPOSER_MENDELSSOHN",
+    "COMPOSER_CLEMENTI",
+    "COMPOSER_GURLITT",
+    "COMPOSER_MOSZKOWSKI",
+    "COMPOSER_SHOSTAKOVICH",
+    "COMPOSER_HELLER",
+    "COMPOSER_ALKAN",
+    "COMPOSER_LYADOV",
+    "COMPOSER_BORTKIEWICZ",
+    "COMPOSER_WEBER",
+    "COMPOSER_HANDEL",
+    "COMPOSER_RAVEL",
+    "COMPOSER_SIBELIUS",
+    "COMPOSER_BARBER",
+    "COMPOSER_FAURE",
+    "COMPOSER_KAPUSTIN",
+    "COMPOSER_KABALEVSKY",
+    "COMPOSER_HUMMEL",
+    "COMPOSER_BURGMULLER",
+    "COMPOSER_DVORAK",
+    "COMPOSER_MEDTNER",
+    "COMPOSER_FRANCK",
+    "COMPOSER_CRAMER",
+    "COMPOSER_CHAMINADE",
+    "COMPOSER_ELGAR",
+    "COMPOSER_ALBENIZ",
+    "COMPOSER_THALBERG",
+    "COMPOSER_GLASS",
+    "COMPOSER_TURINA",
+    "COMPOSER_MOMPOU",
+    "COMPOSER_POULENC",
+    "COMPOSER_REGER",
+    "COMPOSER_BUSONI",
+    "COMPOSER_BOWEN",
+    "COMPOSER_GRETCHANINOV",
+    "COMPOSER_PEJACEVIC",
+    "COMPOSER_BLUMENFELD",
+    "COMPOSER_FIELD",
+    "COMPOSER_SAINT_SAENS",
+    "COMPOSER_BERTINI",
+    "COMPOSER_SCHOENBERG",
+    "COMPOSER_BERG",
+    "COMPOSER_BEYER",
+    "COMPOSER_BONIS",
+    "COMPOSER_GLAZUNOV",
+    "COMPOSER_GLIERE",
+    "COMPOSER_CIMAROSA",
+    "COMPOSER_REINECKE",
+    "COMPOSER_MERIKANTO",
+    "COMPOSER_MACDOWELL",
+    "COMPOSER_GOEDICKE",
+    "COMPOSER_FARRENC",
+    "COMPOSER_VILLA_LOBOS",
+    "COMPOSER_STRAUSS",
+    "COMPOSER_LANGE",
+    "COMPOSER_GOTTSCHALK",
+    "COMPOSER_ARENSKY",
+    "COMPOSER_GRANADOS",
+    "COMPOSER_LIGETI",
+    "COMPOSER_LYAPUNOV",
+    "COMPOSER_YOSHIMATSU",
 )
+STYLE_TOKEN_NAMES: tuple[str, ...] = ("STYLE_UNCOND", *COMPOSER_TOKEN_NAMES)
+NAMED_COMPOSER_STYLES: frozenset[str] = frozenset(COMPOSER_TOKEN_NAMES)
+
 STYLE_TOKEN_OFFSET = NUM_SPECIAL_TOKENS
 STYLE_UNCOND_TOKEN_ID = STYLE_TOKEN_OFFSET
 _STYLE_NAME_TO_ID: dict[str, int] = {
     name: STYLE_TOKEN_OFFSET + idx for idx, name in enumerate(STYLE_TOKEN_NAMES)
 }
-_STYLE_ALIAS_TO_NAME: dict[str, str] = {
-    name.lower(): name for name in STYLE_TOKEN_NAMES
-}
-_STYLE_ALIAS_TO_NAME.update(
-    {
-        "uncond": "STYLE_UNCOND",
-        "unconditional": "STYLE_UNCOND",
-        "other": "COMPOSER_OTHER",
-    }
-)
-_COMPOSER_KEYWORD_TO_STYLE: dict[str, str] = {
-    "chopin": "COMPOSER_CHOPIN",
-    "liszt": "COMPOSER_LISZT",
-    "debussy": "COMPOSER_DEBUSSY",
-    "rachmaninoff": "COMPOSER_RACHMANINOFF",
-    "rachmaninov": "COMPOSER_RACHMANINOFF",
-    "beethoven": "COMPOSER_BEETHOVEN",
-    "bach": "COMPOSER_BACH",
-    "schubert": "COMPOSER_SCHUBERT",
-    "schumann": "COMPOSER_SCHUMANN",
-    "mozart": "COMPOSER_MOZART",
-}
-_WORD_RE = re.compile(r"[a-z]+")
 
-SECTION_TOKEN_NAMES: tuple[str, ...] = (
-    "SECTION_UNSPEC",
-    "SECTION_OPENING",
-    "SECTION_DEVELOPMENT",
-    "SECTION_RECAP",
-    "SECTION_ENDING",
+# Piecewise 10ms-grid time-shift bins (35 bins, 10ms..2000ms):
+#   10..120 step 10 (12), 140..240 step 20 (6), 280..400 step 40 (4),
+#   450..600 step 50 (4), 700..1000 step 100 (4), 1200..2000 step 200 (5).
+DEFAULT_TIME_SHIFT_BINS_MS: tuple[int, ...] = (
+    10,
+    20,
+    30,
+    40,
+    50,
+    60,
+    70,
+    80,
+    90,
+    100,
+    110,
+    120,
+    140,
+    160,
+    180,
+    200,
+    220,
+    240,
+    280,
+    320,
+    360,
+    400,
+    450,
+    500,
+    550,
+    600,
+    700,
+    800,
+    900,
+    1000,
+    1200,
+    1400,
+    1600,
+    1800,
+    2000,
 )
-COUNTDOWN_THRESHOLDS_MS: tuple[tuple[str, int], ...] = (
-    ("COUNTDOWN_30S", 30_000),
-    ("COUNTDOWN_15S", 15_000),
-    ("COUNTDOWN_5S", 5_000),
-)
-COUNTDOWN_TOKEN_NAMES: tuple[str, ...] = tuple(name for name, _ in COUNTDOWN_THRESHOLDS_MS)
+
 LENGTH_TOKEN_NAMES: tuple[str, ...] = (
     "LENGTH_UNSPEC",
     "LENGTH_SHORT",
@@ -129,6 +198,324 @@ _LENGTH_ALIAS_TO_NAME.update(
     }
 )
 
+# 120 BPM (500,000 us/beat) with 500 ticks/beat gives exactly 1 tick per millisecond.
+MIDI_TEMPO_US_PER_BEAT = 500_000
+MIDI_TICKS_PER_BEAT = 500
+
+_LATIN_ASCII_TRANSLATION = str.maketrans(
+    {
+        "ł": "l",
+        "Ł": "L",
+        "ø": "o",
+        "Ø": "O",
+        "đ": "d",
+        "Đ": "D",
+        "ß": "ss",
+        "æ": "ae",
+        "Æ": "AE",
+        "œ": "oe",
+        "Œ": "OE",
+    }
+)
+_WORD_RE = re.compile(r"[a-z]+")
+_UNCOND_ALIASES: frozenset[str] = frozenset(
+    {"style_uncond", "uncond", "unconditional", "none", "unknown"}
+)
+
+# Verified composer transliteration and spelling aliases (lowercase canonical keys).
+_COMPOSER_ALIAS_MAP: dict[str, str] = {
+    "rachmaninoff": "rachmaninoff",
+    "rachmaninov": "rachmaninoff",
+    "rachmaninow": "rachmaninoff",
+    "rakhmaninov": "rachmaninoff",
+    "rakhmaninoff": "rachmaninoff",
+    "rachmaninof": "rachmaninoff",
+    "rachmoninoff": "rachmaninoff",
+    "rachmanioff": "rachmaninoff",
+    "rachmaninff": "rachmaninoff",
+    "tchaikovsky": "tchaikovsky",
+    "tschaikowsky": "tchaikovsky",
+    "tschaikowski": "tchaikovsky",
+    "tchaikowsky": "tchaikovsky",
+    "tchaikovski": "tchaikovsky",
+    "tschaikovsky": "tchaikovsky",
+    "tchaikoski": "tchaikovsky",
+    "tchaikovskiy": "tchaikovsky",
+    "czajkowski": "tchaikovsky",
+    "czajko": "tchaikovsky",
+    "chaikovsky": "tchaikovsky",
+    "prokofiev": "prokofiev",
+    "prokofieff": "prokofiev",
+    "prokofjew": "prokofiev",
+    "prokofjev": "prokofiev",
+    "prokofiew": "prokofiev",
+    "prokofief": "prokofiev",
+    "scriabin": "scriabin",
+    "skrjabin": "scriabin",
+    "skryabin": "scriabin",
+    "scriabine": "scriabin",
+    "skriabin": "scriabin",
+    "skriabine": "scriabin",
+    "shostakovich": "shostakovich",
+    "schostakowitsch": "shostakovich",
+    "shostakovitch": "shostakovich",
+    "chostakovitch": "shostakovich",
+    "schostakovich": "shostakovich",
+    "mussorgsky": "mussorgsky",
+    "mussorgski": "mussorgsky",
+    "moussorgski": "mussorgsky",
+    "moussorgsky": "mussorgsky",
+    "stravinsky": "stravinsky",
+    "strawinsky": "stravinsky",
+    "glazunov": "glazunov",
+    "glasunov": "glazunov",
+    "lyadov": "lyadov",
+    "liadov": "lyadov",
+    "ljadov": "lyadov",
+    "liadow": "lyadov",
+    "lyadow": "lyadov",
+    "lyapunov": "lyapunov",
+    "ljapunov": "lyapunov",
+    "liapunov": "lyapunov",
+    "medtner": "medtner",
+    "metner": "medtner",
+    "kabalevsky": "kabalevsky",
+    "kabalewski": "kabalevsky",
+    "kabalevski": "kabalevsky",
+    "kabalewskij": "kabalevsky",
+    "kabalewsky": "kabalevsky",
+    "kabalevsy": "kabalevsky",
+    "kabalevesky": "kabalevsky",
+    "kabalevskij": "kabalevsky",
+    "balakirev": "balakirev",
+    "balakirew": "balakirev",
+    "borodin": "borodin",
+    "borodine": "borodin",
+    "rimsky-korsakov": "rimsky_korsakov",
+    "rimsky_korsakov": "rimsky_korsakov",
+    "korsakov": "rimsky_korsakov",
+    "rimsky-korsakow": "rimsky_korsakov",
+    "rimski-korsakow": "rimsky_korsakov",
+    "arensky": "arensky",
+    "arenskij": "arensky",
+    "arenski": "arensky",
+    "bortkiewicz": "bortkiewicz",
+    "bortkevich": "bortkiewicz",
+    "bortkievitcz": "bortkiewicz",
+    "bortkievich": "bortkiewicz",
+    "bortkewicz": "bortkiewicz",
+    "bortkiewich": "bortkiewicz",
+    "bortkiewitcz": "bortkiewicz",
+    "bortkievicz": "bortkiewicz",
+    "blumenfeld": "blumenfeld",
+    "blumenfield": "blumenfeld",
+    "blumenfeild": "blumenfeld",
+    "gretchaninov": "gretchaninov",
+    "grechaninov": "gretchaninov",
+    "gretchaninoff": "gretchaninov",
+    "maykapar": "maykapar",
+    "maikapar": "maykapar",
+    "myaskovsky": "myaskovsky",
+    "miaskovsky": "myaskovsky",
+    "miaskowsky": "myaskovsky",
+    "miaskowski": "myaskovsky",
+    "khachaturian": "khachaturian",
+    "chatschaturjan": "khachaturian",
+    "goedicke": "goedicke",
+    "gedike": "goedicke",
+    "gliere": "gliere",
+    "glier": "gliere",
+    "handel": "handel",
+    "haendel": "handel",
+    "mendelssohn": "mendelssohn",
+    "mendelssohn-bartholdy": "mendelssohn",
+    "mendelssohn_bartholdy": "mendelssohn",
+    "hensel": "hensel",
+    "hensel-mendelssohn": "hensel",
+    "hensel_mendelssohn": "hensel",
+    "mendelssohn-hensel": "hensel",
+    "mendelssohn_hensel": "hensel",
+    "debussy": "debussy",
+    "debussey": "debussy",
+    "debussi": "debussy",
+    "chopin": "chopin",
+    "szopen": "chopin",
+    "schubert": "schubert",
+    "szubert": "schubert",
+    "mozart": "mozart",
+    "mocart": "mozart",
+    "bach": "bach",
+    "bakh": "bach",
+    "saint-saens": "saint_saens",
+    "saint_saens": "saint_saens",
+    "saintsaens": "saint_saens",
+    "saens": "saint_saens",
+    "villa-lobos": "villa_lobos",
+    "villa_lobos": "villa_lobos",
+    "villalobos": "villa_lobos",
+    "schoenberg": "schoenberg",
+    "schonberg": "schoenberg",
+    "moszkowski": "moszkowski",
+    "moszkowsky": "moszkowski",
+    "burgmuller": "burgmuller",
+    "burgmuler": "burgmuller",
+    "szymanowski": "szymanowski",
+    "szymanoswski": "szymanowski",
+    "szymansowski": "szymanowski",
+    "szymanowsky": "szymanowski",
+    "paderewski": "paderewski",
+    "paderewsky": "paderewski",
+    "kuhlau": "kuhlau",
+    "kuhlaun": "kuhlau",
+    "diabelli": "diabelli",
+    "diabell": "diabelli",
+    "hummel": "hummel",
+    "hummell": "hummel",
+    "chaminade": "chaminade",
+    "chaminaude": "chaminade",
+    "pejacevic": "pejacevic",
+    "pejacovic": "pejacevic",
+    "bonis": "bonis",
+    "mel_bonis": "bonis",
+    "mel-bonis": "bonis",
+    "melbonis": "bonis",
+    "nielsen": "nielsen",
+    "nielson": "nielsen",
+    "liebermann": "liebermann",
+    "lieberman": "liebermann",
+    "dussek": "dussek",
+    "dusik": "dussek",
+    "lemoine": "lemoine",
+    "lemoin": "lemoine",
+    "mereaux": "mereaux",
+    "mereaux-athilat": "mereaux",
+    "mereaux_athilat": "mereaux",
+    "cramer": "cramer",
+    "cramer-bulow": "cramer",
+    "cramer_bulow": "cramer",
+    "strauss": "strauss",
+    "strauss-grunfeld": "strauss",
+    "strauss_grunfeld": "strauss",
+    "schumann": "schumann",
+    "schumann-wieck": "clara_schumann",
+    "schumann_wieck": "clara_schumann",
+    "clara_schumann": "clara_schumann",
+    "clara-schumann": "clara_schumann",
+    "o'halloran": "ohalloran",
+    "ohalloran": "ohalloran",
+    "coleridge-taylor": "coleridge_taylor",
+    "coleridge_taylor": "coleridge_taylor",
+    "castelnuovo-tedesco": "castelnuovo_tedesco",
+    "castelnuovo_tedesco": "castelnuovo_tedesco",
+    "d'indy": "d_indy",
+    "d_indy": "d_indy",
+}
+
+# Adjacent word pairs identifying multi-word or hyphenated canonical surnames.
+_COMPOUND_WORD_PAIRS: dict[tuple[str, str], str] = {
+    ("saint", "saens"): "saint_saens",
+    ("villa", "lobos"): "villa_lobos",
+    ("rimsky", "korsakov"): "rimsky_korsakov",
+    ("rimsky", "korsakow"): "rimsky_korsakov",
+    ("rimski", "korsakow"): "rimsky_korsakov",
+    ("coleridge", "taylor"): "coleridge_taylor",
+    ("castelnuovo", "tedesco"): "castelnuovo_tedesco",
+    ("d", "indy"): "d_indy",
+    ("o", "halloran"): "ohalloran",
+    ("mel", "bonis"): "bonis",
+    ("mendelssohn", "bartholdy"): "mendelssohn",
+    ("cramer", "bulow"): "cramer",
+    ("strauss", "grunfeld"): "strauss",
+    ("mereaux", "athilat"): "mereaux",
+}
+
+
+def _normalize_ascii_lower(text: str) -> str:
+    translated = text.translate(_LATIN_ASCII_TRANSLATION)
+    decomposed = unicodedata.normalize("NFKD", translated)
+    ascii_only = decomposed.encode("ascii", "ignore").decode("ascii")
+    return ascii_only.strip().lower()
+
+
+def normalize_composer_name(composer: str | None) -> str:
+    """Normalize a composer name, style token, or alias to a canonical lowercase key.
+
+    Returns ``""`` for ``None``, blank strings, and explicit unconditional/unknown aliases.
+    Handles MAESTRO/ATEPP slash-delimited credits (primary composer before ``/``),
+    ``"Last, First"`` ordering, diacritics, verified transliterations, hyphenated surnames,
+    and distinct-composer disambiguation (e.g. Clara Schumann vs Robert Schumann,
+    Fanny Hensel/Mendelssohn vs Felix Mendelssohn vs Adolf von Henselt,
+    Karol Szymanowski vs Maria Szymanowska).
+    """
+    if composer is None:
+        return ""
+    normalized = _normalize_ascii_lower(composer)
+    if not normalized or normalized in _UNCOND_ALIASES:
+        return ""
+
+    primary = normalized.split("/")[0].strip()
+    if not primary or primary in _UNCOND_ALIASES:
+        return ""
+    if primary.startswith("composer_"):
+        primary = primary[len("composer_") :]
+        if not primary or primary in _UNCOND_ALIASES:
+            return ""
+
+    words = _WORD_RE.findall(primary)
+    if not words:
+        return ""
+    word_set = set(words)
+
+    # Preserve distinct composers that share a surname or hyphenated form.
+    if "schumann" in word_set and ("clara" in word_set or "wieck" in word_set):
+        return "clara_schumann"
+    if "hensel" in word_set or ("fanny" in word_set and "mendelssohn" in word_set):
+        return "hensel"
+
+    direct = _COMPOSER_ALIAS_MAP.get(primary)
+    if direct is not None:
+        return direct
+
+    for idx in range(len(words) - 1):
+        compound = _COMPOUND_WORD_PAIRS.get((words[idx], words[idx + 1]))
+        if compound is not None:
+            return compound
+
+    surname_part = primary.split(",")[0].strip() if "," in primary else primary
+    direct_surname = _COMPOSER_ALIAS_MAP.get(surname_part)
+    if direct_surname is not None:
+        return direct_surname
+
+    surname_words = _WORD_RE.findall(surname_part)
+    if not surname_words:
+        return ""
+    last = surname_words[-1]
+    return _COMPOSER_ALIAS_MAP.get(last, last)
+
+
+def composer_to_style_name(composer: str | None) -> str:
+    """Map a composer name or style alias to its canonical style token name.
+
+    Resolves all Top-80 canonical composers (including transliterations and aliases) to
+    ``COMPOSER_<NAME>`` and maps blank, unconditional, or unmapped composers directly to
+    ``STYLE_UNCOND``.
+    """
+    canonical = normalize_composer_name(composer)
+    if not canonical:
+        return "STYLE_UNCOND"
+    candidate = f"COMPOSER_{canonical.upper()}"
+    return candidate if candidate in _STYLE_NAME_TO_ID else "STYLE_UNCOND"
+
+
+def composer_to_style_token(composer: str | None) -> int:
+    """Map a composer name or style alias to its style token ID."""
+    return _STYLE_NAME_TO_ID[composer_to_style_name(composer)]
+
+
+def style_to_token(style: str | None) -> int:
+    """Resolve a style token name, short alias, or composer name to its style token ID."""
+    return composer_to_style_token(style)
+
 
 def resolve_length_name(length: str | None) -> str:
     """Resolve a length bucket name or short alias to its canonical LENGTH_* token name."""
@@ -143,84 +530,6 @@ def resolve_length_name(length: str | None) -> str:
             f"Unknown length '{length}'; expected one of unspec, short, medium, long, epic"
         )
     return resolved
-
-
-_SECTION_ALIAS_TO_NAME: dict[str, str] = {
-    name.lower(): name for name in SECTION_TOKEN_NAMES
-}
-_SECTION_ALIAS_TO_NAME.update(
-    {
-        "unspec": "SECTION_UNSPEC",
-        "unspecified": "SECTION_UNSPEC",
-        "none": "SECTION_UNSPEC",
-        "opening": "SECTION_OPENING",
-        "intro": "SECTION_OPENING",
-        "beginning": "SECTION_OPENING",
-        "development": "SECTION_DEVELOPMENT",
-        "dev": "SECTION_DEVELOPMENT",
-        "middle": "SECTION_DEVELOPMENT",
-        "recap": "SECTION_RECAP",
-        "recapitulation": "SECTION_RECAP",
-        "ending": "SECTION_ENDING",
-        "coda": "SECTION_ENDING",
-        "outro": "SECTION_ENDING",
-        "finale": "SECTION_ENDING",
-    }
-)
-
-
-def resolve_section_name(section: str | None) -> str:
-    """Resolve a section name or short alias to its canonical SECTION_* token name."""
-    if section is None:
-        return "SECTION_UNSPEC"
-    normalized = _normalize_ascii_lower(section)
-    if not normalized:
-        return "SECTION_UNSPEC"
-    resolved = _SECTION_ALIAS_TO_NAME.get(normalized)
-    if resolved is None:
-        raise ValueError(
-            f"Unknown section '{section}'; expected one of "
-            "unspec, opening, development, recap, ending"
-        )
-    return resolved
-
-# 120 BPM (500,000 us/beat) with 500 ticks/beat gives exactly 1 tick per millisecond.
-MIDI_TEMPO_US_PER_BEAT = 500_000
-MIDI_TICKS_PER_BEAT = 500
-
-
-def _normalize_ascii_lower(text: str) -> str:
-    decomposed = unicodedata.normalize("NFKD", text)
-    ascii_only = decomposed.encode("ascii", "ignore").decode("ascii")
-    return ascii_only.strip().lower()
-
-
-def composer_to_style_name(composer: str | None) -> str:
-    """Map a MAESTRO canonical_composer string (or style alias) to a canonical style token name.
-
-    Returns ``STYLE_UNCOND`` for ``None`` or blank strings, maps exact style token names
-    and short aliases directly, checks slash-delimited composer/arranger credits in order
-    using whole-word matching, and falls back to ``COMPOSER_OTHER`` for unrecognized names.
-    """
-    if composer is None:
-        return "STYLE_UNCOND"
-    normalized = _normalize_ascii_lower(composer)
-    if not normalized:
-        return "STYLE_UNCOND"
-    if normalized in _STYLE_ALIAS_TO_NAME:
-        return _STYLE_ALIAS_TO_NAME[normalized]
-
-    for segment in normalized.split("/"):
-        for word in _WORD_RE.findall(segment):
-            style_name = _COMPOSER_KEYWORD_TO_STYLE.get(word)
-            if style_name is not None:
-                return style_name
-    return "COMPOSER_OTHER"
-
-
-def composer_to_style_token(composer: str | None) -> int:
-    """Map a MAESTRO canonical_composer string (or style alias) to its style token ID."""
-    return _STYLE_NAME_TO_ID[composer_to_style_name(composer)]
 
 
 def _build_duration_bins_ms(
@@ -256,32 +565,56 @@ def _build_duration_bins_ms(
     return tuple(bins)
 
 
+def _build_velocity_bins(
+    num_bins: int,
+    min_velocity: int,
+    max_velocity: int,
+) -> tuple[int, ...]:
+    """Build evenly spaced MIDI velocity bin centers across [min_velocity, max_velocity]."""
+    if num_bins == 1:
+        return (round((min_velocity + max_velocity) / 2.0),)
+    span = max_velocity - min_velocity
+    return tuple(round(min_velocity + idx * span / (num_bins - 1)) for idx in range(num_bins))
+
+
+def _nearest_bin_index(bins: tuple[int, ...], value: float) -> int:
+    """Return index of nearest value in strictly increasing ``bins`` (ties favor lower bin)."""
+    if value <= bins[0]:
+        return 0
+    if value >= bins[-1]:
+        return len(bins) - 1
+    idx = bisect_left(bins, value)
+    if bins[idx] == value:
+        return idx
+    lower = bins[idx - 1]
+    upper = bins[idx]
+    return idx - 1 if (value - lower) <= (upper - value) else idx
+
+
 @dataclass(frozen=True)
 class TokenizerConfig:
-    """Serializable configuration for v2 Duration-based PianoTokenizer."""
+    """Serializable configuration for v3 PianoTokenizer."""
 
     version: str = TOKENIZER_VERSION
     min_pitch: int = PIANO_MIN_PITCH
     max_pitch: int = PIANO_MAX_PITCH
-    num_duration_bins: int = 64
+    num_duration_bins: int = 32
     min_duration_ms: int = 20
     max_duration_ms: int = 4000
     default_duration_ms: int = 250
-    num_velocity_bins: int = 32
+    num_velocity_bins: int = 16
+    min_velocity: int = 16
+    max_velocity: int = 112
     time_step_ms: int = 10
-    max_time_shift_ms: int = 1000
+    time_shift_bins_ms: tuple[int, ...] = DEFAULT_TIME_SHIFT_BINS_MS
     sustain_threshold: int = 64
-    include_section_tokens: bool = True
-    include_countdown_tokens: bool = True
-    include_length_tokens: bool = False
+    include_length_tokens: bool = True
 
     def __post_init__(self) -> None:
         if self.version != TOKENIZER_VERSION:
             raise ValueError(
                 f"Unsupported tokenizer version '{self.version}'; expected '{TOKENIZER_VERSION}'"
             )
-        if self.include_countdown_tokens and not self.include_section_tokens:
-            raise ValueError("include_countdown_tokens=True requires include_section_tokens=True")
         if not (0 <= self.min_pitch <= self.max_pitch <= 127):
             raise ValueError(f"Invalid pitch range: {self.min_pitch}..{self.max_pitch}")
         if self.num_duration_bins < 2:
@@ -299,12 +632,26 @@ class TokenizerConfig:
             )
         if self.num_velocity_bins < 1 or self.num_velocity_bins > 127:
             raise ValueError(f"num_velocity_bins must be in 1..127, got {self.num_velocity_bins}")
+        if not (1 <= self.min_velocity <= self.max_velocity <= 127):
+            raise ValueError(
+                f"Invalid velocity range: {self.min_velocity}..{self.max_velocity}"
+            )
+        if self.num_velocity_bins > (self.max_velocity - self.min_velocity + 1):
+            raise ValueError(
+                f"num_velocity_bins ({self.num_velocity_bins}) exceeds velocity range span "
+                f"[{self.min_velocity}, {self.max_velocity}]"
+            )
         if self.time_step_ms < 1:
             raise ValueError(f"time_step_ms must be >= 1, got {self.time_step_ms}")
-        if self.max_time_shift_ms < self.time_step_ms:
-            raise ValueError("max_time_shift_ms must be >= time_step_ms")
-        if self.max_time_shift_ms % self.time_step_ms != 0:
-            raise ValueError("max_time_shift_ms must be a multiple of time_step_ms")
+        if not self.time_shift_bins_ms:
+            raise ValueError("time_shift_bins_ms must be non-empty")
+        prev_ms = 0
+        for shift_ms in self.time_shift_bins_ms:
+            if not isinstance(shift_ms, int) or shift_ms <= prev_ms:
+                raise ValueError(
+                    "time_shift_bins_ms must contain strictly increasing positive integers"
+                )
+            prev_ms = shift_ms
         if not (1 <= self.sustain_threshold <= 127):
             raise ValueError(f"sustain_threshold must be in 1..127, got {self.sustain_threshold}")
 
@@ -318,40 +665,36 @@ class TokenizerConfig:
 
     @property
     def num_time_shifts(self) -> int:
-        return self.max_time_shift_ms // self.time_step_ms
+        return len(self.time_shift_bins_ms)
 
     @property
-    def num_sections(self) -> int:
-        return len(SECTION_TOKEN_NAMES) if self.include_section_tokens else 0
-
-    @property
-    def num_countdowns(self) -> int:
-        return len(COUNTDOWN_TOKEN_NAMES) if self.include_countdown_tokens else 0
+    def max_time_shift_ms(self) -> int:
+        return self.time_shift_bins_ms[-1]
 
     @property
     def num_lengths(self) -> int:
         return len(LENGTH_TOKEN_NAMES) if self.include_length_tokens else 0
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        payload = asdict(self)
+        payload["time_shift_bins_ms"] = list(self.time_shift_bins_ms)
+        return payload
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> TokenizerConfig:
-        version = payload.get("version", TOKENIZER_VERSION)
+        version = payload.get("version")
         if version != TOKENIZER_VERSION:
             raise ValueError(
                 f"Unsupported tokenizer version '{version}'; expected '{TOKENIZER_VERSION}'"
             )
         data = dict(payload)
-        # Legacy manifests/checkpoints omit newer optional control-token flags.
-        data.setdefault("include_section_tokens", False)
-        data.setdefault("include_countdown_tokens", False)
-        data.setdefault("include_length_tokens", False)
+        if "time_shift_bins_ms" in data and data["time_shift_bins_ms"] is not None:
+            data["time_shift_bins_ms"] = tuple(int(ms) for ms in data["time_shift_bins_ms"])
         return cls(**data)
 
 
 class PianoTokenizer:
-    """Deterministic, inspectable v2 Duration-based MIDI tokenizer for 88-key solo piano."""
+    """Deterministic, inspectable v3 compact MIDI tokenizer for 88-key solo piano."""
 
     def __init__(self, config: TokenizerConfig | None = None) -> None:
         self.config = config or TokenizerConfig()
@@ -368,36 +711,7 @@ class PianoTokenizer:
         self.time_shift_offset = self.velocity_offset + self.config.num_velocity_bins
         self.pedal_off_id = self.time_shift_offset + self.config.num_time_shifts
         self.pedal_on_id = self.pedal_off_id + 1
-        self.section_offset = self.pedal_on_id + 1
-        self.has_section_tokens = self.config.include_section_tokens
-        if self.has_section_tokens:
-            self.section_unspec_id: int | None = self.section_offset
-            self.section_opening_id: int | None = self.section_offset + 1
-            self.section_development_id: int | None = self.section_offset + 2
-            self.section_recap_id: int | None = self.section_offset + 3
-            self.section_ending_id: int | None = self.section_offset + 4
-        else:
-            self.section_unspec_id = None
-            self.section_opening_id = None
-            self.section_development_id = None
-            self.section_recap_id = None
-            self.section_ending_id = None
-        self.countdown_offset = self.section_offset + self.config.num_sections
-        self.has_countdown_tokens = self.config.include_countdown_tokens
-        if self.has_countdown_tokens:
-            self.countdown_30s_id: int | None = self.countdown_offset
-            self.countdown_15s_id: int | None = self.countdown_offset + 1
-            self.countdown_5s_id: int | None = self.countdown_offset + 2
-            self.countdown_schedule_ms: tuple[tuple[int, int], ...] = tuple(
-                (self.countdown_offset + idx, thresh_ms)
-                for idx, (_, thresh_ms) in enumerate(COUNTDOWN_THRESHOLDS_MS)
-            )
-        else:
-            self.countdown_30s_id = None
-            self.countdown_15s_id = None
-            self.countdown_5s_id = None
-            self.countdown_schedule_ms = ()
-        self.length_offset = self.countdown_offset + self.config.num_countdowns
+        self.length_offset = self.pedal_on_id + 1
         self.has_length_tokens = self.config.include_length_tokens
         if self.has_length_tokens:
             self.length_unspec_id: int | None = self.length_offset
@@ -419,6 +733,12 @@ class PianoTokenizer:
             max_ms=self.config.max_duration_ms,
             step_ms=self.config.time_step_ms,
         )
+        self._velocity_bins = _build_velocity_bins(
+            num_bins=self.config.num_velocity_bins,
+            min_velocity=self.config.min_velocity,
+            max_velocity=self.config.max_velocity,
+        )
+        self._time_shift_bins_ms = self.config.time_shift_bins_ms
         self._id_to_name = self._build_token_names()
         self._name_to_id = {name: idx for idx, name in enumerate(self._id_to_name)}
 
@@ -426,6 +746,16 @@ class PianoTokenizer:
     def duration_bins_ms(self) -> tuple[int, ...]:
         """Strictly increasing duration bin centers in milliseconds."""
         return self._duration_bins_ms
+
+    @property
+    def velocity_bins(self) -> tuple[int, ...]:
+        """Strictly increasing MIDI velocity bin centers."""
+        return self._velocity_bins
+
+    @property
+    def time_shift_bins_ms(self) -> tuple[int, ...]:
+        """Strictly increasing time-shift bin values in milliseconds."""
+        return self._time_shift_bins_ms
 
     def _build_token_names(self) -> list[str]:
         names = ["PAD", "BOS", "EOS", *STYLE_TOKEN_NAMES]
@@ -435,13 +765,9 @@ class PianoTokenizer:
             names.append(f"DURATION_{duration_ms}ms")
         for vel_bin in range(self.config.num_velocity_bins):
             names.append(f"VELOCITY_{vel_bin}")
-        for step in range(1, self.config.num_time_shifts + 1):
-            names.append(f"TIME_SHIFT_{step * self.config.time_step_ms}ms")
+        for shift_ms in self._time_shift_bins_ms:
+            names.append(f"TIME_SHIFT_{shift_ms}ms")
         names.extend(["PEDAL_OFF", "PEDAL_ON"])
-        if self.has_section_tokens:
-            names.extend(SECTION_TOKEN_NAMES)
-        if self.has_countdown_tokens:
-            names.extend(COUNTDOWN_TOKEN_NAMES)
         if self.has_length_tokens:
             names.extend(LENGTH_TOKEN_NAMES)
         return names
@@ -466,9 +792,17 @@ class PianoTokenizer:
         """Map a composer name or style alias to its style token ID."""
         return self._name_to_id[composer_to_style_name(composer)]
 
+    def style_to_token(self, style: str | None) -> int:
+        """Resolve a style token name, short alias, or composer name to its style token ID."""
+        return self.composer_to_style_token(style)
+
     def is_style_token(self, token_id: int) -> bool:
         """Return True if ``token_id`` is a style/composer control token."""
         return self.style_offset <= token_id < self.note_on_offset
+
+    def is_named_composer_token(self, token_id: int) -> bool:
+        """Return True if ``token_id`` is one of the named ``COMPOSER_*`` tokens."""
+        return (self.style_offset + 1) <= token_id < self.note_on_offset
 
     def is_note_on_token(self, token_id: int) -> bool:
         """Return True if ``token_id`` is a NOTE_ON token."""
@@ -489,18 +823,6 @@ class PianoTokenizer:
     def is_pedal_token(self, token_id: int) -> bool:
         """Return True if ``token_id`` is a sustain pedal token."""
         return token_id in (self.pedal_off_id, self.pedal_on_id)
-
-    def is_section_token(self, token_id: int) -> bool:
-        """Return True if ``token_id`` is a musical-form section/progress token."""
-        return self.has_section_tokens and (
-            self.section_offset <= token_id < self.section_offset + len(SECTION_TOKEN_NAMES)
-        )
-
-    def is_countdown_token(self, token_id: int) -> bool:
-        """Return True if ``token_id`` is an inline conductor countdown cue token."""
-        return self.has_countdown_tokens and (
-            self.countdown_offset <= token_id < self.countdown_offset + len(COUNTDOWN_TOKEN_NAMES)
-        )
 
     def is_length_token(self, token_id: int) -> bool:
         """Return True if ``token_id`` is a static global piece-length bucket token."""
@@ -531,64 +853,9 @@ class PianoTokenizer:
         assert self.length_epic_id is not None
         return self.length_epic_id
 
-    def section_to_name(self, section: str | None) -> str:
-        """Resolve a section alias to its canonical SECTION_* token name."""
-        return resolve_section_name(section)
-
-    def section_to_token(self, section: str | None) -> int:
-        """Resolve a section alias to its token ID (requires include_section_tokens=True)."""
-        if not self.has_section_tokens:
-            raise ValueError("Tokenizer does not include SECTION_* tokens")
-        return self._name_to_id[resolve_section_name(section)]
-
-    def section_token_for_window(
-        self,
-        start: int,
-        window_end: int,
-        seq_len: int,
-        *,
-        eos_anchored: bool = False,
-    ) -> int:
-        """Assign the relative-progress SECTION_* token ID for a window within a piece."""
-        if not self.has_section_tokens:
-            raise ValueError("Tokenizer does not include SECTION_* tokens")
-        assert (
-            self.section_unspec_id is not None
-            and self.section_opening_id is not None
-            and self.section_development_id is not None
-            and self.section_recap_id is not None
-            and self.section_ending_id is not None
-        )
-        if eos_anchored:
-            return self.section_ending_id
-        if seq_len <= 0:
-            return self.section_unspec_id
-        if window_end >= seq_len and start > 0:
-            return self.section_ending_id
-        if start == 0 and window_end >= seq_len:
-            return self.section_opening_id
-        midpoint_progress = (start + 0.5 * (window_end - start)) / float(seq_len)
-        if midpoint_progress < 0.25:
-            return self.section_opening_id
-        if midpoint_progress < 0.60:
-            return self.section_development_id
-        if midpoint_progress < 0.85:
-            return self.section_recap_id
-        return self.section_ending_id
-
     def duration_ms_to_bin(self, duration_ms: float) -> int:
         """Quantize a note duration in milliseconds to the nearest non-linear duration bin."""
-        bins = self._duration_bins_ms
-        if duration_ms <= bins[0]:
-            return 0
-        if duration_ms >= bins[-1]:
-            return len(bins) - 1
-        idx = bisect_left(bins, duration_ms)
-        if bins[idx] == duration_ms:
-            return idx
-        lower = bins[idx - 1]
-        upper = bins[idx]
-        return idx - 1 if (duration_ms - lower) <= (upper - duration_ms) else idx
+        return _nearest_bin_index(self._duration_bins_ms, duration_ms)
 
     def bin_to_duration_ms(self, duration_bin: int) -> int:
         """Map a duration bin index back to its representative duration in milliseconds."""
@@ -599,28 +866,57 @@ class PianoTokenizer:
         return self._duration_bins_ms[duration_bin]
 
     def velocity_to_bin(self, velocity: int) -> int:
-        """Quantize a MIDI note-on velocity (1..127) to a bin index."""
+        """Quantize a MIDI note-on velocity (1..127) to the nearest velocity bin index."""
         clamped = max(1, min(127, int(velocity)))
-        scaled = (clamped - 1) * self.config.num_velocity_bins // 127
-        return min(self.config.num_velocity_bins - 1, scaled)
+        return _nearest_bin_index(self._velocity_bins, clamped)
 
     def bin_to_velocity(self, velocity_bin: int) -> int:
-        """Map a velocity bin index back to its representative MIDI velocity (1..127)."""
+        """Map a velocity bin index back to its representative MIDI velocity."""
         if not (0 <= velocity_bin < self.config.num_velocity_bins):
             raise ValueError(
                 f"Velocity bin {velocity_bin} out of range [0, {self.config.num_velocity_bins})"
             )
-        bin_width = 127.0 / self.config.num_velocity_bins
-        velocity = round((velocity_bin + 0.5) * bin_width)
-        return max(1, min(127, velocity))
+        return self._velocity_bins[velocity_bin]
 
-    def _append_time_shift(self, tokens: list[int], delta_steps: int) -> None:
-        max_steps = self.config.num_time_shifts
-        remaining = delta_steps
-        while remaining > 0:
-            chunk = min(remaining, max_steps)
-            tokens.append(self.time_shift_offset + chunk - 1)
-            remaining -= chunk
+    def time_shift_ms_to_bin(self, delta_ms: float) -> int:
+        """Quantize a time shift in milliseconds to the nearest piecewise TIME_SHIFT bin index."""
+        return _nearest_bin_index(self._time_shift_bins_ms, delta_ms)
+
+    def time_shift_bin_to_ms(self, shift_bin: int) -> int:
+        """Map a time-shift bin index back to its duration in milliseconds."""
+        if not (0 <= shift_bin < self.config.num_time_shifts):
+            raise ValueError(
+                f"Time-shift bin {shift_bin} out of range [0, {self.config.num_time_shifts})"
+            )
+        return self._time_shift_bins_ms[shift_bin]
+
+    def time_shift_token_to_ms(self, token_id: int) -> int:
+        """Return the shift duration in milliseconds for a TIME_SHIFT token ID."""
+        if not self.is_time_shift_token(token_id):
+            raise ValueError(
+                f"Token ID {token_id} is not a TIME_SHIFT token "
+                f"[{self.time_shift_offset}, {self.pedal_off_id})"
+            )
+        return self._time_shift_bins_ms[token_id - self.time_shift_offset]
+
+    def _append_time_shift(self, tokens: list[int], delta_ms: int) -> int:
+        """Append greedy max-bin TIME_SHIFT chunks plus nearest remainder; return emitted ms."""
+        if delta_ms <= 0:
+            return 0
+        max_bin_idx = len(self._time_shift_bins_ms) - 1
+        max_bin_ms = self._time_shift_bins_ms[max_bin_idx]
+        max_token_id = self.time_shift_offset + max_bin_idx
+        emitted_ms = 0
+        remaining = int(delta_ms)
+        while remaining >= max_bin_ms:
+            tokens.append(max_token_id)
+            emitted_ms += max_bin_ms
+            remaining -= max_bin_ms
+        if remaining > 0:
+            bin_idx = self.time_shift_ms_to_bin(remaining)
+            tokens.append(self.time_shift_offset + bin_idx)
+            emitted_ms += self._time_shift_bins_ms[bin_idx]
+        return emitted_ms
 
     def encode_midi(
         self,
@@ -629,7 +925,7 @@ class PianoTokenizer:
         add_eos: bool = True,
         style: str | None = None,
     ) -> list[int]:
-        """Convert an in-memory mido.MidiFile into a deterministic v2 token ID sequence.
+        """Convert an in-memory mido.MidiFile into a deterministic v3 token ID sequence.
 
         Notes are paired from MIDI note-on/note-off intervals into canonical
         ``(optional TIME_SHIFT, optional VELOCITY, NOTE_ON, DURATION)`` events.
@@ -637,9 +933,6 @@ class PianoTokenizer:
         (or at index 0 when ``add_bos=False``); when ``style`` is ``None``, no style
         token is emitted so datasets can inject or drop style prefixes dynamically.
         """
-        # Timeline events:
-        #   pedal: (step, 0, event_seq, pedal_state, 0)
-        #   note:  (step, 1, pitch, event_seq, velocity, duration_bin)
         pedal_events: list[tuple[int, int, int]] = []
         note_events: list[tuple[int, int, int, int, int]] = []
         active_notes: dict[int, tuple[float, int, int, int]] = {}
@@ -725,7 +1018,8 @@ class PianoTokenizer:
         if style is not None:
             tokens.append(self.composer_to_style_token(style))
 
-        current_step = 0
+        last_event_step = 0
+        emitted_ms = 0
         current_velocity_bin: int | None = None
         sustain_pedal_on = False
 
@@ -734,16 +1028,20 @@ class PianoTokenizer:
                 new_pedal_on = bool(value)
                 if new_pedal_on == sustain_pedal_on:
                     continue
-                if step > current_step:
-                    self._append_time_shift(tokens, step - current_step)
-                    current_step = step
+                if step > last_event_step:
+                    target_ms = step * step_ms
+                    if target_ms > emitted_ms:
+                        emitted_ms += self._append_time_shift(tokens, target_ms - emitted_ms)
+                    last_event_step = step
                 tokens.append(self.pedal_on_id if new_pedal_on else self.pedal_off_id)
                 sustain_pedal_on = new_pedal_on
                 continue
 
-            if step > current_step:
-                self._append_time_shift(tokens, step - current_step)
-                current_step = step
+            if step > last_event_step:
+                target_ms = step * step_ms
+                if target_ms > emitted_ms:
+                    emitted_ms += self._append_time_shift(tokens, target_ms - emitted_ms)
+                last_event_step = step
 
             vel_bin = self.velocity_to_bin(value)
             if vel_bin != current_velocity_bin:
@@ -765,17 +1063,17 @@ class PianoTokenizer:
         add_eos: bool = True,
         style: str | None = None,
     ) -> list[int]:
-        """Load a MIDI file from disk and encode it to v2 token IDs."""
+        """Load a MIDI file from disk and encode it to v3 token IDs."""
         midi = mido.MidiFile(str(midi_path))
         return self.encode_midi(midi, add_bos=add_bos, add_eos=add_eos, style=style)
 
     def decode_to_midi(self, token_ids: Sequence[int]) -> mido.MidiFile:
-        """Decode a v2 token ID sequence into a playable Acoustic Grand Piano MidiFile.
+        """Decode a v3 token ID sequence into a playable Acoustic Grand Piano MidiFile.
 
         Schedules exact ``note_off`` ticks from ``DURATION`` tokens, prevents overlapping
         same-pitch stuck notes, gracefully handles malformed/unpaired ``NOTE_ON`` (using
-        ``default_duration_ms``) or stray ``DURATION`` tokens, ignores PAD/BOS/style tokens,
-        and stops on EOS.
+        ``default_duration_ms``) or stray ``DURATION`` tokens, ignores PAD/BOS/style/length
+        control tokens, and stops on EOS.
         """
         midi = mido.MidiFile(ticks_per_beat=MIDI_TICKS_PER_BEAT)
         track = mido.MidiTrack()
@@ -784,7 +1082,6 @@ class PianoTokenizer:
         track.append(mido.MetaMessage("set_tempo", tempo=MIDI_TEMPO_US_PER_BEAT, time=0))
         track.append(mido.Message("program_change", program=0, time=0))
 
-        step_ticks = self.config.time_step_ms  # 1 tick == 1 ms at 120 BPM, 500 ticks/beat
         default_duration_ticks = self.config.default_duration_ms
         current_tick = 0
         last_emitted_tick = 0
@@ -835,9 +1132,6 @@ class PianoTokenizer:
             if not (0 <= token_id < self.vocab_size):
                 raise ValueError(f"Token ID {token_id} out of range [0, {self.vocab_size})")
 
-            if self.is_countdown_token(token_id):
-                continue
-
             if self.is_duration_token(token_id):
                 if pending_note is not None:
                     duration_ticks = self.bin_to_duration_ms(token_id - self.duration_offset)
@@ -851,7 +1145,6 @@ class PianoTokenizer:
             if (
                 token_id in (self.pad_id, self.bos_id)
                 or self.is_style_token(token_id)
-                or self.is_section_token(token_id)
                 or self.is_length_token(token_id)
             ):
                 continue
@@ -865,8 +1158,7 @@ class PianoTokenizer:
                 vel_bin = token_id - self.velocity_offset
                 current_velocity = self.bin_to_velocity(vel_bin)
             elif self.is_time_shift_token(token_id):
-                shift_steps = (token_id - self.time_shift_offset) + 1
-                current_tick += shift_steps * step_ticks
+                current_tick += self.time_shift_token_to_ms(token_id)
             elif token_id == self.pedal_off_id and sustain_pedal_on:
                 flush_due_note_offs(current_tick)
                 emit(

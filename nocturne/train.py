@@ -38,18 +38,16 @@ class TrainConfig:
     pitch_shift_range: int = 6
     time_stretch_range: float = 0.05
     style_dropout_prob: float = 0.15
-    section_dropout_prob: float = 0.15
-    countdown_dropout_prob: float = 0.15
     length_dropout_prob: float = 0.15
     gradient_checkpointing: bool = False
     random_crop: bool = False
     bos_sample_prob: float = 0.0
     eos_sample_prob: float = 0.15
     piece_sampling: str = "chunk"
+    composer_sampling: str = "natural"
+    max_uncond_style_share: float = 0.25
     max_piece_tokens: int | None = None
-    use_section_tokens: bool = True
-    use_countdown_tokens: bool = True
-    use_length_tokens: bool = False
+    use_length_tokens: bool = True
     auto_resume: bool = False
     batch_size: int = 16
     grad_accum_steps: int = 4
@@ -71,7 +69,7 @@ class TrainConfig:
     device: str = "auto"
 
     def __post_init__(self) -> None:
-        min_ctx = 1 + int(self.use_section_tokens) + int(self.use_length_tokens)
+        min_ctx = 1 + int(self.use_length_tokens)
         if self.context_length < min_ctx:
             raise ValueError(f"context_length must be >= {min_ctx}, got {self.context_length}")
         if self.rope_theta is not None and self.rope_theta <= 0.0:
@@ -79,6 +77,14 @@ class TrainConfig:
         if self.piece_sampling not in ("chunk", "balanced"):
             raise ValueError(
                 f"piece_sampling must be 'chunk' or 'balanced', got '{self.piece_sampling}'"
+            )
+        if self.composer_sampling not in ("natural", "balanced"):
+            raise ValueError(
+                f"composer_sampling must be 'natural' or 'balanced', got '{self.composer_sampling}'"
+            )
+        if not (0.0 < self.max_uncond_style_share <= 1.0):
+            raise ValueError(
+                f"max_uncond_style_share must be in (0.0, 1.0], got {self.max_uncond_style_share}"
             )
         if self.batch_size < 1:
             raise ValueError(f"batch_size must be >= 1, got {self.batch_size}")
@@ -127,20 +133,10 @@ class TrainConfig:
             raise ValueError(
                 f"style_dropout_prob must be in [0.0, 1.0], got {self.style_dropout_prob}"
             )
-        if not (0.0 <= self.section_dropout_prob <= 1.0):
-            raise ValueError(
-                f"section_dropout_prob must be in [0.0, 1.0], got {self.section_dropout_prob}"
-            )
-        if not (0.0 <= self.countdown_dropout_prob <= 1.0):
-            raise ValueError(
-                f"countdown_dropout_prob must be in [0.0, 1.0], got {self.countdown_dropout_prob}"
-            )
         if not (0.0 <= self.length_dropout_prob <= 1.0):
             raise ValueError(
                 f"length_dropout_prob must be in [0.0, 1.0], got {self.length_dropout_prob}"
             )
-        if self.use_countdown_tokens and not self.use_section_tokens:
-            raise ValueError("use_countdown_tokens=True requires use_section_tokens=True")
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -602,17 +598,15 @@ def _train_loop(
         pitch_shift_range=train_config.pitch_shift_range,
         time_stretch_range=train_config.time_stretch_range,
         style_dropout_prob=train_config.style_dropout_prob,
-        section_dropout_prob=train_config.section_dropout_prob,
-        countdown_dropout_prob=train_config.countdown_dropout_prob,
         length_dropout_prob=train_config.length_dropout_prob,
         seed=dataset_seed,
         random_crop=train_config.random_crop,
         bos_sample_prob=train_config.bos_sample_prob,
         eos_sample_prob=train_config.eos_sample_prob,
         piece_sampling=train_config.piece_sampling,
+        composer_sampling=train_config.composer_sampling,
+        max_uncond_style_share=train_config.max_uncond_style_share,
         max_piece_tokens=train_config.max_piece_tokens,
-        use_section_tokens=train_config.use_section_tokens,
-        use_countdown_tokens=train_config.use_countdown_tokens,
         use_length_tokens=train_config.use_length_tokens,
     )
     val_dataset = PianoSequenceDataset(
@@ -623,12 +617,8 @@ def _train_loop(
         pitch_shift_range=0,
         time_stretch_range=0.0,
         style_dropout_prob=0.0,
-        section_dropout_prob=0.0,
-        countdown_dropout_prob=0.0,
         length_dropout_prob=0.0,
         eos_sample_prob=0.0,
-        use_section_tokens=train_config.use_section_tokens,
-        use_countdown_tokens=train_config.use_countdown_tokens,
         use_length_tokens=train_config.use_length_tokens,
     )
     if len(train_dataset) == 0:
@@ -674,8 +664,6 @@ def _train_loop(
             if (
                 replace(
                     ckpt_tok_cfg,
-                    include_section_tokens=tokenizer_config.include_section_tokens,
-                    include_countdown_tokens=tokenizer_config.include_countdown_tokens,
                     include_length_tokens=tokenizer_config.include_length_tokens,
                 )
                 != tokenizer_config
@@ -832,20 +820,16 @@ def _train_loop(
             if train_config.piece_sampling != "chunk"
             else ""
         )
-        sec_label = (
-            f", sec_drop={train_config.section_dropout_prob:.2f}"
-            if train_config.use_section_tokens
-            else ", sections=off"
-        )
-        cd_label = (
-            f", cd_drop={train_config.countdown_dropout_prob:.2f}"
-            if train_config.use_countdown_tokens
-            else ", countdowns=off"
+        composer_label = (
+            f", composer_sampling={train_config.composer_sampling}"
+            f"(max_uncond={train_config.max_uncond_style_share:.2f})"
+            if train_config.composer_sampling != "natural"
+            else ""
         )
         len_label = (
             f", len_drop={train_config.length_dropout_prob:.2f}"
             if train_config.use_length_tokens
-            else ""
+            else ", length=off"
         )
         piece_label = (
             f", max_piece_tok={train_config.max_piece_tokens}"
@@ -860,11 +844,11 @@ def _train_loop(
         print(
             f"Data: train={len(train_dataset):,} chunks ({train_dataset.num_sequences} seqs), "
             f"val={len(val_dataset):,} chunks | "
-            f"ctx={train_config.context_length}{sampling_label}{crop_label}, "
+            f"ctx={train_config.context_length}{sampling_label}{composer_label}{crop_label}, "
             f"pitch_shift=+/-{train_config.pitch_shift_range}, "
             f"time_stretch=+/-{train_config.time_stretch_range:.2f}, "
             f"style_drop={train_config.style_dropout_prob:.2f}"
-            f"{sec_label}{cd_label}{len_label}{piece_label} | "
+            f"{len_label}{piece_label} | "
             f"batch={batch_label} | "
             f"steps={start_step}->{train_config.max_steps}",
             flush=True,

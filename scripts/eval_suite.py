@@ -51,15 +51,15 @@ LENGTH_BUCKET_BOUNDS_SEC: dict[str, tuple[float, float]] = {
     "epic": (600.0, float("inf")),
 }
 
-DEFAULT_CLOCK_CFG_SUITE: tuple[SampleSpec, ...] = (
-    # Direct Phase 4 A/B comparison on LENGTH_MEDIUM with prefix-only decaying CFG (256 tokens)
+DEFAULT_EVAL_SUITE: tuple[SampleSpec, ...] = (
+    # Core composers on LENGTH_MEDIUM with prefix-only decaying CFG (256 tokens)
     SampleSpec("chopin_medium_pcfg_s42", "chopin", "medium", 1.3, 256, 42),
     SampleSpec("chopin_medium_pcfg_s101", "chopin", "medium", 1.3, 256, 101, temperature=0.90),
     SampleSpec("debussy_medium_pcfg_s202", "debussy", "medium", 1.3, 256, 202),
     SampleSpec("rachmaninoff_medium_pcfg_s303", "rachmaninoff", "medium", 1.3, 256, 303),
     SampleSpec("liszt_medium_pcfg_s404", "liszt", "medium", 1.3, 256, 404),
     SampleSpec("beethoven_medium_pcfg_s505", "beethoven", "medium", 1.3, 256, 505),
-    # cfg=1.0 comparisons on LENGTH_MEDIUM
+    # cfg=1.0 baselines on LENGTH_MEDIUM
     SampleSpec("chopin_medium_cfg1_s708", "chopin", "medium", 1.0, None, 708),
     SampleSpec("uncond_medium_cfg1_s707", "uncond", "medium", 1.0, None, 707),
     # Multi-bucket adherence: SHORT (<3m) and LONG (6-10m)
@@ -70,8 +70,7 @@ DEFAULT_CLOCK_CFG_SUITE: tuple[SampleSpec, ...] = (
 )
 
 _SAMPLE_LINE_RE = re.compile(
-    r"\[1/1\]\s+(?P<tokens>\d+)\s+tokens,\s+(?P<dur>[0-9.]+)s"
-    r"(?:,\s+[^()]+?)?\s+\((?P<stop>EOS|cutoff)\)"
+    r"\[1/1\]\s+(?P<tokens>\d+)\s+tokens,\s+(?P<dur>[0-9.]+)s\s+\((?P<stop>EOS|cutoff)\)"
 )
 
 
@@ -92,7 +91,7 @@ def _detect_gpu_ids(explicit_gpus: str | None) -> list[str | None]:
 
 def _load_specs(spec_json: Path | None) -> list[SampleSpec]:
     if spec_json is None:
-        return list(DEFAULT_CLOCK_CFG_SUITE)
+        return list(DEFAULT_EVAL_SUITE)
     payload = json.loads(spec_json.read_text(encoding="utf-8"))
     return [SampleSpec(**item) for item in payload]
 

@@ -128,12 +128,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Minimum new tokens before EOS is allowed (default: 300).",
     )
     parser.add_argument(
-        "--target-ending-ratio",
-        type=float,
-        default=0.80,
-        help="Fraction of target duration at which SECTION_ENDING starts (default: 0.80).",
-    )
-    parser.add_argument(
         "--temperature",
         type=float,
         default=0.95,
@@ -260,7 +254,7 @@ def main(argv: list[str] | None = None) -> int:
 
     device = resolve_device(args.device)
     model, tokenizer = load_checkpoint_for_generation(args.checkpoint, device=device)
-    prefix_len = 2 if tokenizer.has_section_tokens else 1
+    prefix_len = 1 + int(tokenizer.has_length_tokens)
 
     all_conditions = _build_conditions(args)
     conditions = [
@@ -291,6 +285,13 @@ def main(argv: list[str] | None = None) -> int:
             prompt_tokens = prompt_cache[cond.prompt_midi]
         prompt_len = (len(prompt_tokens) + prefix_len) if prompt_tokens is not None else prefix_len + 1
 
+        cond_length = (
+            tokenizer.token_to_name(
+                tokenizer.duration_ms_to_length_token(cond.target_duration_sec * 1000.0)
+            )
+            if (tokenizer.has_length_tokens and cond.target_duration_sec is not None)
+            else None
+        )
         scored: list[tuple[Any, list[int]]] = []
         for cand_idx in range(args.num_candidates):
             gcfg = GenerationConfig(
@@ -302,8 +303,8 @@ def main(argv: list[str] | None = None) -> int:
                 repetition_window=args.repetition_window,
                 max_consecutive_time_shifts=args.max_consecutive_time_shifts,
                 style=cond.style,
+                length=cond_length,
                 target_duration_sec=cond.target_duration_sec,
-                target_ending_ratio=args.target_ending_ratio,
                 cfg_scale=args.cfg_scale,
                 use_cache=True,
                 seed=cond.seed_base + cand_idx,

@@ -4,7 +4,7 @@ Single concern owner for:
   - Musical quality & duration/EOS scoring of candidate MIDI token sequences
   - Preference pair schema & serialization (.pt + human-readable .jsonl manifest)
   - Token-level log-probability computation over generated music tokens (masking
-    PAD, BOS, STYLE_*, SECTION_*, prompt prefix, and COUNTDOWN_* tokens)
+    PAD, BOS, STYLE_*, LENGTH_*, and prompt prefix tokens)
   - Pure-PyTorch DPO loss with frozen reference model and optional chosen NLL regularizer
   - Single-GPU and native PyTorch DDP DPO training loop with MAESTRO val-loss monitoring
 """
@@ -79,7 +79,7 @@ def score_candidate_sequence(
     target_duration_sec: float | None = None,
     thresholds: MetricThresholds | None = None,
 ) -> CandidateScore:
-    """Score a generated v2 token sequence on organic EOS, duration adherence, and musicality."""
+    """Score a generated v3 token sequence on organic EOS, duration adherence, and musicality."""
     ended_with_eos = bool(token_ids and int(token_ids[-1]) == tokenizer.eos_id)
     elapsed_sec = compute_sequence_duration_sec(token_ids, tokenizer)
     midi = tokenizer.decode_to_midi(token_ids)
@@ -264,7 +264,7 @@ def _fit_sequence_to_context(
     max_seq_len: int,
     prefix_len: int,
 ) -> tuple[list[int], int]:
-    """Fit a sequence inside ``max_seq_len`` while preserving ``[STYLE(, SECTION)]`` and tail."""
+    """Fit a sequence inside ``max_seq_len`` while preserving ``[STYLE(, LENGTH)]`` and tail."""
     seq = [int(t) for t in tokens]
     if len(seq) <= max_seq_len:
         return seq, min(prompt_len, len(seq))
@@ -344,8 +344,8 @@ def build_music_completion_mask(
     """Return boolean mask ``(B, T-1)`` selecting strictly generated music & EOS targets.
 
     Masks out prompt prefix positions (``target_pos < prompt_len``), ``PAD``, ``BOS``,
-    ``STYLE_*``, ``SECTION_*``, and ``COUNTDOWN_*`` tokens so log-probabilities reflect
-    purely model-generated musical decisions and organic ``EOS`` placement.
+    ``STYLE_*``, and ``LENGTH_*`` tokens so log-probabilities reflect purely
+    model-generated musical decisions and organic ``EOS`` placement.
     """
     seq_len = target_ids.size(1)
     # target_ids[:, t] corresponds to token index (t + 1) in the unshifted sequence.
@@ -357,12 +357,9 @@ def build_music_completion_mask(
     mask = mask & ~(
         (target_ids >= tokenizer.style_offset) & (target_ids < tokenizer.note_on_offset)
     )
-    if tokenizer.has_section_tokens:
-        sec_end = tokenizer.section_offset + tokenizer.config.num_sections
-        mask = mask & ~((target_ids >= tokenizer.section_offset) & (target_ids < sec_end))
-    if tokenizer.has_countdown_tokens:
-        cd_end = tokenizer.countdown_offset + tokenizer.config.num_countdowns
-        mask = mask & ~((target_ids >= tokenizer.countdown_offset) & (target_ids < cd_end))
+    if tokenizer.has_length_tokens:
+        len_end = tokenizer.length_offset + tokenizer.config.num_lengths
+        mask = mask & ~((target_ids >= tokenizer.length_offset) & (target_ids < len_end))
     return mask
 
 
@@ -630,7 +627,7 @@ def _train_dpo_loop(
         else raw_policy
     )
 
-    prefix_len = 2 if tokenizer.has_section_tokens else 1
+    prefix_len = 1 + int(tokenizer.has_length_tokens)
     dataset = DPOPairDataset(
         pairs,
         max_seq_len=policy_cfg.max_seq_len,
@@ -666,8 +663,7 @@ def _train_dpo_loop(
             split="validation",
             context_length=policy_cfg.max_seq_len,
             stride=None,
-            use_section_tokens=tokenizer.has_section_tokens,
-            use_countdown_tokens=tokenizer.has_countdown_tokens,
+            use_length_tokens=tokenizer.has_length_tokens,
         )
         val_sampler: DistributedSampler[Any] | None = (
             DistributedSampler(

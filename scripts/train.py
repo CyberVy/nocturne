@@ -27,7 +27,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=Path("checkpoints/phase2_v2"),
+        default=Path("checkpoints/phase2_v3"),
         help="Directory for latest.pt, best.pt, best_inference.pt, and metrics.jsonl.",
     )
     parser.add_argument(
@@ -81,21 +81,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Train-only probability of dropping style prefix to STYLE_UNCOND for CFG (default: 0.15).",
     )
     parser.add_argument(
-        "--section-dropout-prob",
-        type=float,
-        default=0.15,
-        help="Train-only probability of dropping section prefix to SECTION_UNSPEC (default: 0.15).",
-    )
-    parser.add_argument(
-        "--countdown-dropout-prob",
-        type=float,
-        default=0.15,
-        help=(
-            "Train-only probability of omitting inline COUNTDOWN_30S/15S/5S cues on EOS-ending "
-            "windows so the model also ends gracefully without countdowns (default: 0.15)."
-        ),
-    )
-    parser.add_argument(
         "--length-dropout-prob",
         type=float,
         default=0.15,
@@ -105,22 +90,9 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
-        "--no-section-tokens",
+        "--no-length-tokens",
         action="store_true",
-        help="Disable SECTION_* musical-form prefix tokens (legacy 300-token v2 layout).",
-    )
-    parser.add_argument(
-        "--no-countdown-tokens",
-        action="store_true",
-        help="Disable inline COUNTDOWN_30S/15S/5S tokens (legacy 305-token v2 layout).",
-    )
-    parser.add_argument(
-        "--use-length-tokens",
-        action="store_true",
-        help=(
-            "Enable static global LENGTH_* piece-duration bucket prefix tokens "
-            "(UNSPEC, SHORT <3m, MEDIUM 3-6m, LONG 6-10m, EPIC >=10m)."
-        ),
+        help="Disable static global LENGTH_* prefix tokens (257-token v3 layout instead of default 262).",
     )
     parser.add_argument(
         "--piece-sampling",
@@ -129,6 +101,24 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Train-only window sampling distribution: 'chunk' (linear in piece length) or "
             "'balanced' (sqrt-weighted per piece so long pieces do not drown out full pieces)."
+        ),
+    )
+    parser.add_argument(
+        "--composer-sampling",
+        choices=("natural", "balanced"),
+        default="natural",
+        help=(
+            "Train-only composer sampling mode: 'natural' (corpus distribution) or 'balanced' "
+            "(equalize present named composers and cap STYLE_UNCOND share)."
+        ),
+    )
+    parser.add_argument(
+        "--max-uncond-style-share",
+        type=float,
+        default=0.25,
+        help=(
+            "Maximum STYLE_UNCOND chunk share when --composer-sampling balanced is enabled "
+            "(default: 0.25)."
         ),
     )
     parser.add_argument(
@@ -230,9 +220,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.context_length is not None
         else int(MODEL_PRESETS[args.preset]["max_seq_len"])
     )
-    use_section_tokens = not args.no_section_tokens
-    use_countdown_tokens = use_section_tokens and (not args.no_countdown_tokens)
-    use_length_tokens = bool(args.use_length_tokens)
+    use_length_tokens = not args.no_length_tokens
     train_config = TrainConfig(
         token_dir=str(args.token_dir),
         output_dir=str(args.output_dir),
@@ -243,17 +231,15 @@ def main(argv: list[str] | None = None) -> int:
         pitch_shift_range=args.pitch_shift_range,
         time_stretch_range=args.time_stretch_range,
         style_dropout_prob=args.style_dropout_prob,
-        section_dropout_prob=args.section_dropout_prob,
-        countdown_dropout_prob=args.countdown_dropout_prob,
         length_dropout_prob=args.length_dropout_prob,
         gradient_checkpointing=args.gradient_checkpointing,
         random_crop=args.random_crop,
         bos_sample_prob=args.bos_sample_prob,
         eos_sample_prob=args.eos_sample_prob,
         piece_sampling=args.piece_sampling,
+        composer_sampling=args.composer_sampling,
+        max_uncond_style_share=args.max_uncond_style_share,
         max_piece_tokens=args.max_piece_tokens,
-        use_section_tokens=use_section_tokens,
-        use_countdown_tokens=use_countdown_tokens,
         use_length_tokens=use_length_tokens,
         auto_resume=args.auto_resume,
         batch_size=args.batch_size,
@@ -298,8 +284,6 @@ def main(argv: list[str] | None = None) -> int:
             effective_tok = PianoTokenizer(
                 replace(
                     metadata.tokenizer_config,
-                    include_section_tokens=use_section_tokens,
-                    include_countdown_tokens=use_countdown_tokens,
                     include_length_tokens=use_length_tokens,
                 )
             )

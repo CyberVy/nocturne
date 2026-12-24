@@ -1,4 +1,4 @@
-"""Tokenize MAESTRO v3.0.0 MIDI files into compact uint16 v2 split shards."""
+"""Tokenize MAESTRO v3.0.0 MIDI files into compact uint16 v3 split shards."""
 
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ def tokenize_maestro(
     tokenizer: PianoTokenizer | None = None,
     max_tracks: int | None = None,
 ) -> dict[str, SplitShardStats]:
-    """Encode MAESTRO MIDI tracks per split and write v2 uint16 shards + metadata.json."""
+    """Encode MAESTRO MIDI tracks per split and write v3 uint16 shards + metadata.json."""
     active_tokenizer = tokenizer or PianoTokenizer()
     tracks = load_maestro_metadata(data_dir, verify_files=True)
     split_stats: dict[str, SplitShardStats] = {}
@@ -83,7 +83,7 @@ def tokenize_maestro(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Tokenize MAESTRO v3.0.0 MIDI files into uint16 v2 numpy shards."
+        description="Tokenize MAESTRO v3.0.0 MIDI files into uint16 v3 numpy shards (vocab_size=262)."
     )
     parser.add_argument(
         "--data-dir",

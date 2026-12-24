@@ -22,36 +22,22 @@ import numpy as np
 from nocturne.data.maestro import VALID_SPLITS, filter_tracks_by_split, load_maestro_metadata
 from nocturne.tokenizer import (
     LENGTH_TOKEN_NAMES,
+    NAMED_COMPOSER_STYLES,
     STYLE_TOKEN_NAMES,
+    STYLE_UNCOND_TOKEN_ID,
     PianoTokenizer,
     TokenizerConfig,
+    composer_to_style_name,
+    composer_to_style_token,
+    normalize_composer_name,
 )
 
-# Clean 305-token layout: 0..299 core piano/style tokens + 300..304 static LENGTH_* buckets.
-CORPUS_TOKENIZER_CONFIG = TokenizerConfig(
-    include_section_tokens=False,
-    include_countdown_tokens=False,
-    include_length_tokens=True,
-)
+# Canonical v3 262-token layout (Top-80 composers + compact bins + static LENGTH_* buckets).
+CORPUS_TOKENIZER_CONFIG = TokenizerConfig()
 COMPLETE_PIECE_MAX_TOKENS = 12_288
 SHORT_CONTEXT_MAX_TOKENS = 4_096
 DEDUP_MODES: tuple[str, ...] = ("strict", "recording", "off")
-NAMED_COMPOSER_STYLES: frozenset[str] = frozenset(
-    name for name in STYLE_TOKEN_NAMES if name not in ("STYLE_UNCOND", "COMPOSER_OTHER")
-)
 
-# Known transliteration variants normalized prior to PianoTokenizer.composer_to_style_token.
-_COMPOSER_WORD_NORMALIZATION: dict[str, str] = {
-    "rachmaninow": "rachmaninoff",
-    "rakhmaninov": "rachmaninoff",
-    "rakhmaninoff": "rachmaninoff",
-    "rachmaninov": "rachmaninoff",
-    "szopen": "chopin",
-    "debussi": "debussy",
-    "szubert": "schubert",
-    "mocart": "mozart",
-    "bakh": "bach",
-}
 _DEFAULT_CATALOG_BY_COMPOSER: dict[str, str] = {
     "bach": "bwv",
     "mozart": "k",
@@ -60,7 +46,6 @@ _DEFAULT_CATALOG_BY_COMPOSER: dict[str, str] = {
     "scarlatti": "k",
     "haydn": "hob",
 }
-_WORD_RE = re.compile(r"[a-z]+")
 _CATALOG_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "op",
@@ -165,7 +150,7 @@ _PITCH_MIN_CONTAINMENT = 0.15
 
 
 def create_corpus_tokenizer() -> PianoTokenizer:
-    """Return the canonical 305-token PianoTokenizer (LENGTH_* enabled, no section/countdown)."""
+    """Return the canonical v3 262-token PianoTokenizer (LENGTH_* enabled)."""
     return PianoTokenizer(CORPUS_TOKENIZER_CONFIG)
 
 
@@ -175,46 +160,22 @@ def _to_ascii_lower(text: str) -> str:
     return ascii_only.strip().lower()
 
 
-def normalize_composer_name(composer: str | None) -> str:
-    """Normalize punctuation, accents, and known transliterations in composer metadata."""
-    if composer is None:
-        return ""
-    cleaned = _to_ascii_lower(composer).replace("_", " ").replace("-", " ")
-    if not cleaned:
-        return ""
-
-    def _replace_word(match: re.Match[str]) -> str:
-        word = match.group(0)
-        return _COMPOSER_WORD_NORMALIZATION.get(word, word)
-
-    return _WORD_RE.sub(_replace_word, cleaned)
-
-
 def map_composer_to_style(
     composer: str | None,
     tokenizer: PianoTokenizer | None = None,
 ) -> tuple[str, int]:
-    """Normalize ``composer`` and map it to ``(style_name, style_token_id)``."""
-    active_tokenizer = tokenizer or create_corpus_tokenizer()
-    normalized = normalize_composer_name(composer)
-    query: str | None = normalized if normalized else None
-    style_name = active_tokenizer.composer_to_style_name(query)
-    style_token_id = active_tokenizer.composer_to_style_token(query)
-    return style_name, style_token_id
+    """Map ``composer`` to ``(style_name, style_token_id)`` via ``nocturne.tokenizer``."""
+    if tokenizer is not None:
+        return (
+            tokenizer.composer_to_style_name(composer),
+            tokenizer.composer_to_style_token(composer),
+        )
+    return composer_to_style_name(composer), composer_to_style_token(composer)
 
 
 def canonical_composer_surname(composer: str) -> str:
-    """Extract a canonical lowercase composer surname for leak-free title blocking."""
-    normalized = normalize_composer_name(composer)
-    if not normalized:
-        return ""
-    primary = normalized.split("/")[0].strip()
-    if "," in primary:
-        before_comma = _WORD_RE.findall(primary.split(",")[0])
-        if before_comma:
-            return before_comma[-1]
-    words = _WORD_RE.findall(primary)
-    return words[-1] if words else ""
+    """Extract a canonical lowercase composer key via ``nocturne.tokenizer``."""
+    return normalize_composer_name(composer)
 
 
 def _strip_leading_zeros(num_str: str) -> str:
@@ -304,7 +265,7 @@ class QualityFilterConfig:
 
 @dataclass(frozen=True)
 class MidiQualityMetrics:
-    """Quality statistics derived directly from a v2 encoded token sequence."""
+    """Quality statistics derived directly from a v3 encoded token sequence."""
 
     num_tokens: int
     token_duration_ms: int
@@ -460,14 +421,14 @@ def analyze_tokens_and_fingerprint(
     tokens: Sequence[int],
     tokenizer: PianoTokenizer,
 ) -> tuple[MidiQualityMetrics, MidiFingerprint]:
-    """Compute quality metrics and content fingerprints in a single pass over v2 tokens."""
+    """Compute quality metrics and content fingerprints in a single pass over v3 tokens."""
     ts_start = tokenizer.time_shift_offset
     pedal_off = tokenizer.pedal_off_id
     note_start = tokenizer.note_on_offset
     dur_start = tokenizer.duration_offset
     vel_start = tokenizer.velocity_offset
     min_pitch = tokenizer.config.min_pitch
-    step_ms = tokenizer.config.time_step_ms
+    ts_bins = tokenizer.time_shift_bins_ms
     dur_bins = tokenizer.duration_bins_ms
     default_dur_ms = tokenizer.config.default_duration_ms
 
@@ -478,7 +439,7 @@ def analyze_tokens_and_fingerprint(
     while idx < num_tokens:
         tok = int(tokens[idx])
         if ts_start <= tok < pedal_off:
-            current_ms += (tok - ts_start + 1) * step_ms
+            current_ms += ts_bins[tok - ts_start]
         elif note_start <= tok < dur_start:
             pitch = min_pitch + (tok - note_start)
             dur_ms = default_dur_ms
@@ -1346,49 +1307,49 @@ def tokenize_reference_split(
 def apply_train_selection_caps(
     pieces: Sequence[TokenizedPiece],
     *,
-    max_aria_other: int | None = None,
+    max_aria_uncond: int | None = None,
     target_train_tokens: int | None = None,
     seed: int = 42,
 ) -> tuple[list[TokenizedPiece], Counter[str]]:
-    """Optionally cap Aria COMPOSER_OTHER count and/or total train tokens deterministically.
+    """Optionally cap Aria STYLE_UNCOND count and/or total train tokens deterministically.
 
     Priority order under ``target_train_tokens``:
       1. MAESTRO train (always prioritized first)
       2. ATEPP clean performances
-      3. Aria-MIDI 9 named composers
-      4. Aria-MIDI COMPOSER_OTHER (deterministically shuffled by ``seed``)
+      3. Aria-MIDI Top-80 named composers
+      4. Aria-MIDI STYLE_UNCOND (deterministically shuffled by ``seed``)
     """
     drops: Counter[str] = Counter()
     working = list(pieces)
 
-    if max_aria_other is not None:
-        if max_aria_other < 0:
-            raise ValueError(f"max_aria_other must be >= 0, got {max_aria_other}")
-        aria_other = [
+    if max_aria_uncond is not None:
+        if max_aria_uncond < 0:
+            raise ValueError(f"max_aria_uncond must be >= 0, got {max_aria_uncond}")
+        aria_uncond = [
             p
             for p in working
-            if p.entry.source == "aria" and p.entry.style_name == "COMPOSER_OTHER"
+            if p.entry.source == "aria" and p.entry.style_token_id == STYLE_UNCOND_TOKEN_ID
         ]
-        if len(aria_other) > max_aria_other:
+        if len(aria_uncond) > max_aria_uncond:
             # Prefer higher audio_score, breaking ties deterministically via seeded RNG.
             rng = random.Random(seed)
-            tie_break = {p.entry.entry_id: rng.random() for p in aria_other}
-            aria_other_sorted = sorted(
-                aria_other,
+            tie_break = {p.entry.entry_id: rng.random() for p in aria_uncond}
+            aria_uncond_sorted = sorted(
+                aria_uncond,
                 key=lambda p: (
                     -(p.entry.audio_score if p.entry.audio_score is not None else 0.0),
                     tie_break[p.entry.entry_id],
                 ),
             )
-            keep_ids = {p.entry.entry_id for p in aria_other_sorted[:max_aria_other]}
+            keep_ids = {p.entry.entry_id for p in aria_uncond_sorted[:max_aria_uncond]}
             filtered: list[TokenizedPiece] = []
             for p in working:
                 if (
                     p.entry.source == "aria"
-                    and p.entry.style_name == "COMPOSER_OTHER"
+                    and p.entry.style_token_id == STYLE_UNCOND_TOKEN_ID
                     and p.entry.entry_id not in keep_ids
                 ):
-                    drops["cap_aria_other"] += 1
+                    drops["cap_aria_uncond"] += 1
                     continue
                 filtered.append(p)
             working = filtered
@@ -1409,7 +1370,7 @@ def apply_train_selection_caps(
         for p in working
         if p.entry.source == "aria" and p.entry.style_name in NAMED_COMPOSER_STYLES
     ]
-    tier_aria_other = [
+    tier_aria_uncond = [
         p
         for p in working
         if p.entry.source == "aria" and p.entry.style_name not in NAMED_COMPOSER_STYLES
@@ -1419,11 +1380,11 @@ def apply_train_selection_caps(
     ]
 
     rng = random.Random(seed)
-    rng.shuffle(tier_aria_other)
+    rng.shuffle(tier_aria_uncond)
 
     selected: list[TokenizedPiece] = []
     accumulated = 0
-    for tier in (tier_maestro, tier_atepp, tier_aria_named, tier_aria_other, tier_other_sources):
+    for tier in (tier_maestro, tier_atepp, tier_aria_named, tier_aria_uncond, tier_other_sources):
         for piece in tier:
             if accumulated >= target_train_tokens:
                 drops[f"cap_target_tokens:{piece.entry.source}"] += 1
@@ -1481,6 +1442,8 @@ def summarize_tokenized_split(
 
     named_count = sum(style_counts.get(name, 0) for name in NAMED_COMPOSER_STYLES)
     named_tokens = sum(style_tokens.get(name, 0) for name in NAMED_COMPOSER_STYLES)
+    uncond_count = style_counts.get("STYLE_UNCOND", 0)
+    uncond_tokens = style_tokens.get("STYLE_UNCOND", 0)
 
     sorted_lengths = sorted(lengths)
     median_tokens = (
@@ -1519,6 +1482,12 @@ def summarize_tokenized_split(
             "ratio": round(named_count / num_seqs, 4) if num_seqs > 0 else 0.0,
             "tokens": named_tokens,
             "token_ratio": round(named_tokens / total_tokens, 4) if total_tokens > 0 else 0.0,
+        },
+        "uncond_style_share": {
+            "count": uncond_count,
+            "ratio": round(uncond_count / num_seqs, 4) if num_seqs > 0 else 0.0,
+            "tokens": uncond_tokens,
+            "token_ratio": round(uncond_tokens / total_tokens, 4) if total_tokens > 0 else 0.0,
         },
     }
 

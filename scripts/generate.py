@@ -136,25 +136,18 @@ def main(argv: list[str] | None = None) -> int:
         "--max-consecutive-time-shifts",
         type=int,
         default=None,
-        help="Optional cap on consecutive TIME_SHIFT tokens (e.g., 4 caps silence at <=4s).",
+        help="Optional cap on consecutive TIME_SHIFT tokens (e.g., 2 caps silence at <=4s, 4 at <=8s).",
     )
     parser.add_argument(
         "--style",
         type=str,
         default="uncond",
         help=(
-            "Composer/style conditioning prefix (e.g. 'uncond', 'chopin', 'liszt', "
-            "'debussy', 'rachmaninoff', 'beethoven', 'bach', 'schubert', 'schumann', "
-            "'mozart', 'other', or a full MAESTRO composer name; default: uncond)."
-        ),
-    )
-    parser.add_argument(
-        "--section",
-        type=str,
-        default=None,
-        help=(
-            "Musical-form section prefix (unspec, opening, development, recap, ending). "
-            "Defaults to an automatic musical arc when --auto-ending is set, else unspec."
+            "Composer/style conditioning prefix: 'uncond', any of the 80 canonical "
+            "composers (e.g. 'chopin', 'liszt', 'debussy', 'rachmaninoff', "
+            "'tchaikovsky', 'beethoven', 'bach', 'schubert', 'schumann', 'mozart', "
+            "'scriabin', 'ravel', 'prokofiev', 'saint-saens'), or a full composer "
+            "name / transliteration (unknown names resolve to STYLE_UNCOND; default: uncond)."
         ),
     )
     parser.add_argument(
@@ -168,30 +161,13 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
-        "--auto-ending",
-        action="store_true",
-        help=(
-            "Transition the section prefix to SECTION_ENDING near --target-ending-ratio "
-            "so generated pieces conclude naturally with a cadence and EOS."
-        ),
-    )
-    parser.add_argument(
-        "--target-ending-ratio",
-        type=float,
-        default=0.80,
-        help=(
-            "Fraction of --max-new-tokens (or --target-duration-sec when set) at which "
-            "section conditioning switches to SECTION_ENDING (default: 0.80)."
-        ),
-    )
-    parser.add_argument(
         "--target-duration-sec",
         type=float,
         default=None,
         help=(
-            "Target total musical duration in seconds. Tracks actual elapsed TIME_SHIFT "
-            "milliseconds (including any --prompt-midi) and drives section transitions "
-            "from elapsed_sec / target_duration_sec."
+            "Optional target total musical duration in seconds. Tracks actual elapsed "
+            "TIME_SHIFT milliseconds (including any --prompt-midi), infers --length "
+            "when unset, and stops generation once target duration is reached."
         ),
     )
     parser.add_argument(
@@ -238,7 +214,7 @@ def main(argv: list[str] | None = None) -> int:
     device = resolve_device(args.device)
     model, tokenizer = load_checkpoint_for_generation(args.checkpoint, device=device)
 
-    prefix_len = 1 + int(tokenizer.has_section_tokens) + int(tokenizer.has_length_tokens)
+    prefix_len = 1 + int(tokenizer.has_length_tokens)
     prompt_tokens: list[int] | None = None
     if args.prompt_midi is not None:
         if args.prompt_max_tokens is not None and args.prompt_max_tokens < 1:
@@ -269,10 +245,7 @@ def main(argv: list[str] | None = None) -> int:
         dry_penalty_last_n=args.dry_penalty_last_n,
         max_consecutive_time_shifts=args.max_consecutive_time_shifts,
         style=args.style,
-        section=args.section,
         length=args.length,
-        auto_ending=args.auto_ending,
-        target_ending_ratio=args.target_ending_ratio,
         target_duration_sec=args.target_duration_sec,
         cfg_scale=args.cfg_scale,
         cfg_max_tokens=args.cfg_max_tokens,
@@ -285,25 +258,19 @@ def main(argv: list[str] | None = None) -> int:
 
     output_paths = resolve_output_paths(args.output, args.num_samples)
     resolved_style = tokenizer.composer_to_style_name(config.style)
-    effective_auto_ending = config.auto_ending or (
-        tokenizer.has_section_tokens and config.target_duration_sec is not None
-    )
-    section_desc = ""
-    if tokenizer.has_section_tokens:
-        if config.section is None and effective_auto_ending:
-            section_desc = f", section=AUTO_ARC->ENDING@{config.target_ending_ratio:.2f}"
-        else:
-            sec_name = tokenizer.section_to_name(config.section or "unspec")
-            ending_note = (
-                f"->ENDING@{config.target_ending_ratio:.2f}" if effective_auto_ending else ""
-            )
-            section_desc = f", section={sec_name}{ending_note}"
-    if config.target_duration_sec is not None:
-        cd_note = "+countdown" if tokenizer.has_countdown_tokens else ""
-        section_desc += f", target_duration_sec={config.target_duration_sec:.1f}{cd_note}"
+    cond_desc = ""
     if tokenizer.has_length_tokens:
-        len_name = tokenizer.length_to_name(config.length)
-        section_desc += f", length={len_name}"
+        if config.length is not None:
+            len_name = tokenizer.length_to_name(config.length)
+        elif config.target_duration_sec is not None:
+            len_name = tokenizer.token_to_name(
+                tokenizer.duration_ms_to_length_token(config.target_duration_sec * 1000.0)
+            )
+        else:
+            len_name = tokenizer.length_to_name(None)
+        cond_desc += f", length={len_name}"
+    if config.target_duration_sec is not None:
+        cond_desc += f", target_duration_sec={config.target_duration_sec:.1f}"
 
     cfg_desc = (
         f"cfg_scale={config.cfg_scale}->{1.0}@{config.cfg_max_tokens}"
@@ -326,7 +293,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     print(
         f"Generating {args.num_samples} sample(s) on {device} | {prompt_desc} | "
-        f"style={resolved_style}{section_desc}, {cfg_desc}, "
+        f"style={resolved_style}{cond_desc}, {cfg_desc}, "
         f"max_new_tokens={config.max_new_tokens}, temp={config.temperature}, "
         f"top_k={config.top_k}, top_p={config.top_p}, "
         f"rep_penalty={config.repetition_penalty}{dry_desc}, "
@@ -350,10 +317,8 @@ def main(argv: list[str] | None = None) -> int:
         saved_path = tokenizer.decode_to_file(tokens, dest)
         stop_reason = "EOS" if (tokens and tokens[-1] == tokenizer.eos_id) else "cutoff"
         dur_sec = compute_sequence_duration_sec(tokens, tokenizer)
-        cd_count = sum(1 for tok in tokens if tokenizer.is_countdown_token(tok))
-        cd_desc = f", cd={cd_count}" if cd_count > 0 else ""
         print(
-            f"  [{idx + 1}/{len(sequences)}] {len(tokens)} tokens, {dur_sec:.1f}s{cd_desc} "
+            f"  [{idx + 1}/{len(sequences)}] {len(tokens)} tokens, {dur_sec:.1f}s "
             f"({stop_reason}) -> {saved_path}",
             flush=True,
         )

@@ -1,13 +1,13 @@
-"""Autoregressive MIDI token generation for PianoTransformer (v2 Style + Section + CFG).
+"""Autoregressive MIDI token generation for PianoTransformer (v3 Style + Length + CFG).
 
 Strictly decoupled from audio rendering: this module loads a PianoTransformer
 checkpoint, encodes optional MIDI prompts, runs autoregressive sampling
-(composer/style and musical-form section prefix conditioning, automatic
-ending-phase transition, batched Classifier-Free Guidance, incremental KV
-caching with prefix-preserving sliding-window resets, repetition penalty,
-sequence-level DRY anti-loop penalty, consecutive time-shift capping,
-temperature, top-k, top-p, control-token masking, and EOS early stopping),
-and returns token sequences ready for MIDI decoding.
+(composer/style and optional static length-bucket prefix conditioning, batched
+Classifier-Free Guidance, incremental KV caching with prefix-preserving
+sliding-window resets, repetition penalty, sequence-level DRY anti-loop penalty,
+consecutive time-shift capping, temperature, top-k, top-p, control-token
+masking, and EOS / target-duration early stopping), and returns token sequences
+ready for MIDI decoding.
 """
 
 from __future__ import annotations
@@ -49,10 +49,7 @@ class GenerationConfig:
     dry_penalty_last_n: int = 2048
     max_consecutive_time_shifts: int | None = None
     style: str = "uncond"
-    section: str | None = None
     length: str | None = None
-    auto_ending: bool = False
-    target_ending_ratio: float = 0.80
     target_duration_sec: float | None = None
     cfg_scale: float = 1.0
     cfg_max_tokens: int | None = None
@@ -93,10 +90,6 @@ class GenerationConfig:
             raise ValueError(
                 "max_consecutive_time_shifts must be >= 1 when set, "
                 f"got {self.max_consecutive_time_shifts}"
-            )
-        if not (0.0 <= self.target_ending_ratio <= 1.0):
-            raise ValueError(
-                f"target_ending_ratio must be in [0.0, 1.0], got {self.target_ending_ratio}"
             )
         if self.target_duration_sec is not None and (
             not math.isfinite(self.target_duration_sec) or self.target_duration_sec <= 0.0
@@ -374,15 +367,30 @@ def _count_trailing_time_shifts(
     return (rev_non_ts.to(dtype=torch.long).cumsum(dim=1) == 0).sum(dim=1)
 
 
+def _time_shift_bins_tensor(
+    tokenizer: PianoTokenizer,
+    device: torch.device,
+) -> torch.Tensor:
+    """Return a 1D long tensor mapping TIME_SHIFT bin index -> milliseconds."""
+    return torch.tensor(tokenizer.time_shift_bins_ms, dtype=torch.long, device=device)
+
+
 def _compute_elapsed_ms(
     sequences: torch.Tensor,
-    ts_start: int,
-    ts_end: int,
-    step_ms: int,
+    tokenizer: PianoTokenizer,
+    ts_bins_ms: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Compute elapsed musical time in milliseconds per sequence from TIME_SHIFT tokens."""
+    """Compute elapsed musical time in milliseconds per sequence from piecewise TIME_SHIFT bins."""
+    ts_start = tokenizer.time_shift_offset
+    ts_end = tokenizer.pedal_off_id
+    bins = (
+        ts_bins_ms
+        if ts_bins_ms is not None
+        else _time_shift_bins_tensor(tokenizer, sequences.device)
+    )
     is_ts = (sequences >= ts_start) & (sequences < ts_end)
-    deltas = torch.where(is_ts, (sequences - ts_start + 1) * step_ms, 0)
+    bin_indices = (sequences - ts_start).clamp(0, bins.numel() - 1)
+    deltas = torch.where(is_ts, bins[bin_indices], 0)
     return deltas.sum(dim=1, dtype=torch.long)
 
 
@@ -390,17 +398,16 @@ def compute_sequence_duration_sec(
     token_ids: Sequence[int],
     tokenizer: PianoTokenizer,
 ) -> float:
-    """Compute elapsed musical duration in seconds from TIME_SHIFT tokens up to EOS."""
+    """Compute elapsed musical duration in seconds from piecewise TIME_SHIFT tokens up to EOS."""
     ts_start = tokenizer.time_shift_offset
     ts_end = tokenizer.pedal_off_id
-    step_ms = tokenizer.config.time_step_ms
     total_ms = 0
     for raw_token in token_ids:
         token_id = int(raw_token)
         if token_id == tokenizer.eos_id:
             break
         if ts_start <= token_id < ts_end:
-            total_ms += (token_id - ts_start + 1) * step_ms
+            total_ms += tokenizer.time_shift_token_to_ms(token_id)
     return total_ms / 1000.0
 
 
@@ -487,7 +494,7 @@ def _build_context_window(
     tail_start: int,
     prefix_len: int,
 ) -> torch.Tensor:
-    """Return `[prefix_tokens] + sequences[:, tail_start:]` preserving style/section prefixes."""
+    """Return `[prefix_tokens] + sequences[:, tail_start:]` preserving style/length prefixes."""
     if tail_start <= prefix_len:
         return sequences
     return torch.cat([sequences[:, :prefix_len], sequences[:, tail_start:]], dim=1)
@@ -500,88 +507,21 @@ def _build_cfg_batch(cond_window: torch.Tensor, style_uncond_id: int) -> torch.T
     return torch.cat([cond_window, uncond_window], dim=0)
 
 
-def _target_section_for_step(
-    step: int,
-    *,
-    max_new_tokens: int,
-    base_section_id: int,
-    auto_ending: bool,
-    target_ending_ratio: float,
-    auto_arc: bool,
-    tokenizer: PianoTokenizer,
-) -> int:
-    """Resolve the active SECTION_* token ID for generation step ``step``."""
-    if not auto_ending:
-        return base_section_id
-    assert (
-        tokenizer.section_opening_id is not None
-        and tokenizer.section_development_id is not None
-        and tokenizer.section_recap_id is not None
-        and tokenizer.section_ending_id is not None
-    )
-    ending_step = int(max_new_tokens * target_ending_ratio)
-    if step >= ending_step:
-        return tokenizer.section_ending_id
-    if not auto_arc:
-        return base_section_id
-    ratio = step / float(ending_step)
-    if ratio < 0.30:
-        return tokenizer.section_opening_id
-    if ratio < 0.70:
-        return tokenizer.section_development_id
-    return tokenizer.section_recap_id
-
-
-def _target_section_for_duration(
-    elapsed_ms: int,
-    *,
-    target_duration_ms: float,
-    base_section_id: int,
-    auto_ending: bool,
-    target_ending_ratio: float,
-    auto_arc: bool,
-    tokenizer: PianoTokenizer,
-) -> int:
-    """Resolve the active SECTION_* token ID from real-time elapsed musical milliseconds."""
-    if not auto_ending:
-        return base_section_id
-    assert (
-        tokenizer.section_opening_id is not None
-        and tokenizer.section_development_id is not None
-        and tokenizer.section_recap_id is not None
-        and tokenizer.section_ending_id is not None
-    )
-    ending_ms = target_duration_ms * target_ending_ratio
-    if elapsed_ms >= ending_ms:
-        return tokenizer.section_ending_id
-    if not auto_arc:
-        return base_section_id
-    ratio = elapsed_ms / ending_ms
-    if ratio < 0.30:
-        return tokenizer.section_opening_id
-    if ratio < 0.70:
-        return tokenizer.section_development_id
-    return tokenizer.section_recap_id
-
-
 def _prepare_prompt_batch(
     prompt_tokens: Sequence[int] | torch.Tensor | None,
     *,
     style_token_id: int,
-    section_token_id: int | None,
     length_token_id: int | None = None,
     tokenizer: PianoTokenizer,
     num_samples: int,
     vocab_size: int,
     device: torch.device,
 ) -> torch.Tensor:
-    """Normalize prompt tokens into ``[style, (section,) (length,) ...]`` prefix layout."""
+    """Normalize prompt tokens into ``[STYLE, (LENGTH,) ...]`` prefix layout."""
     if num_samples < 1:
         raise ValueError(f"num_samples must be >= 1, got {num_samples}")
 
     prefix_ids = [style_token_id]
-    if section_token_id is not None:
-        prefix_ids.append(section_token_id)
     if length_token_id is not None:
         prefix_ids.append(length_token_id)
     if prompt_tokens is None:
@@ -607,12 +547,6 @@ def _prepare_prompt_batch(
             tensor = tensor[1:]
             if tensor.numel() == 0:
                 raise ValueError("prompt_tokens must contain at least 1 token after style prefix")
-        if tokenizer.has_section_tokens and tokenizer.is_section_token(int(tensor[0].item())):
-            tensor = tensor[1:]
-            if tensor.numel() == 0:
-                raise ValueError(
-                    "prompt_tokens must contain at least 1 token after section prefix"
-                )
         if tokenizer.has_length_tokens and tokenizer.is_length_token(int(tensor[0].item())):
             tensor = tensor[1:]
             if tensor.numel() == 0:
@@ -649,21 +583,6 @@ def _prepare_prompt_batch(
         elif bool(starts_with_style.any().item()):
             raise ValueError("2D prompt_tokens must either all start with a style token or none")
 
-        if tokenizer.has_section_tokens:
-            sec_col = body[:, 0]
-            sec_end = tokenizer.section_offset + tokenizer.config.num_sections
-            starts_with_sec = (sec_col >= tokenizer.section_offset) & (sec_col < sec_end)
-            if bool(starts_with_sec.all().item()):
-                body = body[:, 1:]
-                if body.size(1) == 0:
-                    raise ValueError(
-                        "prompt_tokens must contain at least 1 token after section prefix"
-                    )
-            elif bool(starts_with_sec.any().item()):
-                raise ValueError(
-                    "2D prompt_tokens must either all start with a section token or none"
-                )
-
         if tokenizer.has_length_tokens:
             len_col = body[:, 0]
             len_end = tokenizer.length_offset + tokenizer.config.num_lengths
@@ -697,15 +616,16 @@ def generate_tokens(
     device: str | torch.device | None = None,
     tokenizer: PianoTokenizer | None = None,
 ) -> list[list[int]]:
-    """Generate one or more v2 MIDI token sequences autoregressively.
+    """Generate one or more v3 MIDI token sequences autoregressively.
 
-    Prefixes every sequence with its resolved style token (and musical-form section
-    token when the tokenizer includes ``SECTION_*`` tokens: ``[STYLE, SECTION, BOS, ...]``),
-    supports ``auto_ending`` phase transition into ``SECTION_ENDING`` near
-    ``target_ending_ratio``, supports batched Classifier-Free Guidance, uses incremental
-    KV caching with prefix-preserving sliding-window resets past ``max_seq_len``, applies
-    CTRL repetition penalty and consecutive time-shift capping, suppresses PAD/BOS/style/
-    section control tokens, and stops early once every sequence emits ``EOS``.
+    Prefixes every sequence with ``[STYLE, (LENGTH,) BOS, ...]``, supports
+    batched Classifier-Free Guidance (swapping only column 0 ``STYLE`` to
+    ``STYLE_UNCOND`` while preserving ``LENGTH_*``), uses incremental KV
+    caching with prefix-preserving sliding-window resets past ``max_seq_len``,
+    applies CTRL repetition penalty, dual-stream DRY anti-loop penalty, and
+    consecutive time-shift capping, masks PAD/BOS/STYLE/LENGTH control tokens
+    mid-stream, and stops early once every sequence emits ``EOS`` or reaches
+    ``target_duration_sec``.
     """
     cfg = config or GenerationConfig()
     active_tokenizer = tokenizer if tokenizer is not None else PianoTokenizer()
@@ -722,65 +642,37 @@ def generate_tokens(
             f"{active_tokenizer.note_on_offset}) exceeds model vocab_size ({vocab_size})"
         )
 
-    has_sections = active_tokenizer.has_section_tokens
-    if has_sections and (
-        active_tokenizer.section_offset + active_tokenizer.config.num_sections > vocab_size
-    ):
-        raise ValueError(
-            f"Tokenizer section tokens exceed model vocab_size ({vocab_size})"
-        )
-    has_countdowns = active_tokenizer.has_countdown_tokens
-    if has_countdowns and (
-        active_tokenizer.countdown_offset + active_tokenizer.config.num_countdowns > vocab_size
-    ):
-        raise ValueError(
-            f"Tokenizer countdown tokens exceed model vocab_size ({vocab_size})"
-        )
     has_lengths = active_tokenizer.has_length_tokens
     if has_lengths and (
         active_tokenizer.length_offset + active_tokenizer.config.num_lengths > vocab_size
     ):
         raise ValueError(f"Tokenizer length tokens exceed model vocab_size ({vocab_size})")
-    if not has_sections and (
-        cfg.section is not None or cfg.auto_ending or cfg.target_duration_sec is not None
-    ):
-        raise ValueError(
-            "Checkpoint tokenizer does not include SECTION_* tokens; "
-            "cannot use section, auto_ending, or target_duration_sec conditioning"
-        )
     if not has_lengths and cfg.length is not None:
         raise ValueError(
             "Checkpoint tokenizer does not include LENGTH_* tokens; "
             "cannot use length conditioning"
         )
 
-    style_token_id = active_tokenizer.composer_to_style_token(cfg.style)
+    style_token_id = active_tokenizer.style_to_token(cfg.style)
     style_uncond_id = active_tokenizer.style_uncond_id
     use_cfg = cfg.cfg_scale > 1.0 and style_token_id != style_uncond_id
 
-    effective_auto_ending = cfg.auto_ending or (
-        has_sections and cfg.target_duration_sec is not None
-    )
-    section_token_id: int | None = None
-    auto_arc = False
-    if has_sections:
-        if cfg.section is None:
-            auto_arc = effective_auto_ending
-            initial_section = "opening" if effective_auto_ending else "unspec"
+    length_token_id: int | None = None
+    if has_lengths:
+        if cfg.length is not None:
+            length_token_id = active_tokenizer.length_to_token(cfg.length)
+        elif cfg.target_duration_sec is not None:
+            length_token_id = active_tokenizer.duration_ms_to_length_token(
+                cfg.target_duration_sec * 1000.0
+            )
         else:
-            initial_section = cfg.section
-        section_token_id = active_tokenizer.section_to_token(initial_section)
+            length_token_id = active_tokenizer.length_to_token(None)
 
-    length_token_id: int | None = (
-        active_tokenizer.length_to_token(cfg.length) if has_lengths else None
-    )
-
-    prefix_len = 1 + int(has_sections) + int(has_lengths)
+    prefix_len = 1 + int(has_lengths)
     resolved_device = next(model.parameters()).device if device is None else resolve_device(device)
     sequences = _prepare_prompt_batch(
         prompt_tokens,
         style_token_id=style_token_id,
-        section_token_id=section_token_id,
         length_token_id=length_token_id,
         tokenizer=active_tokenizer,
         num_samples=num_samples,
@@ -790,7 +682,6 @@ def generate_tokens(
 
     ts_start = active_tokenizer.time_shift_offset
     ts_end = active_tokenizer.pedal_off_id
-    step_ms = active_tokenizer.config.time_step_ms
     needs_ts_tracking = (
         cfg.max_consecutive_time_shifts is not None or cfg.target_duration_sec is not None
     )
@@ -804,8 +695,13 @@ def generate_tokens(
         if cfg.max_consecutive_time_shifts is not None
         else None
     )
+    ts_bins_ms: torch.Tensor | None = (
+        _time_shift_bins_tensor(active_tokenizer, resolved_device)
+        if cfg.target_duration_sec is not None
+        else None
+    )
     elapsed_ms: torch.Tensor | None = (
-        _compute_elapsed_ms(sequences, ts_start, ts_end, step_ms)
+        _compute_elapsed_ms(sequences, active_tokenizer, ts_bins_ms)
         if cfg.target_duration_sec is not None
         else None
     )
@@ -818,20 +714,6 @@ def generate_tokens(
         active_tokenizer.bos_id,
         *range(active_tokenizer.style_offset, active_tokenizer.note_on_offset),
     ]
-    if has_sections:
-        forbidden_ids.extend(
-            range(
-                active_tokenizer.section_offset,
-                active_tokenizer.section_offset + active_tokenizer.config.num_sections,
-            )
-        )
-    if has_countdowns:
-        forbidden_ids.extend(
-            range(
-                active_tokenizer.countdown_offset,
-                active_tokenizer.countdown_offset + active_tokenizer.config.num_countdowns,
-            )
-        )
     if has_lengths:
         forbidden_ids.extend(
             range(
@@ -847,118 +729,12 @@ def generate_tokens(
         generator = torch.Generator(device=resolved_device)
         generator.manual_seed(cfg.seed)
 
-    has_live_countdown = has_countdowns and target_duration_ms is not None
-    batch_size = sequences.size(0)
-    if has_live_countdown and batch_size > 1:
-        # Each sample crosses 30s/15s/5s remaining at its own step, so run rows independently
-        # to keep exact inline countdown positions and KV caches without ragged padding.
-        results: list[list[int]] = []
-        for row_idx in range(batch_size):
-            row_out = _generate_batch_sequences(
-                model=model,
-                sequences=sequences[row_idx : row_idx + 1],
-                cfg=cfg,
-                active_tokenizer=active_tokenizer,
-                resolved_device=resolved_device,
-                style_uncond_id=style_uncond_id,
-                use_cfg=use_cfg,
-                has_sections=has_sections,
-                effective_auto_ending=effective_auto_ending,
-                section_token_id=section_token_id,
-                auto_arc=auto_arc,
-                prefix_len=prefix_len,
-                ts_start=ts_start,
-                ts_end=ts_end,
-                step_ms=step_ms,
-                consecutive_ts=(
-                    consecutive_ts[row_idx : row_idx + 1] if consecutive_ts is not None else None
-                ),
-                elapsed_ms=(
-                    elapsed_ms[row_idx : row_idx + 1] if elapsed_ms is not None else None
-                ),
-                target_duration_ms=target_duration_ms,
-                has_live_countdown=True,
-                base_forbidden=base_forbidden,
-                forbidden_with_eos=forbidden_with_eos,
-                generator=generator,
-            )
-            results.extend(row_out)
-        return results
-
-    return _generate_batch_sequences(
-        model=model,
-        sequences=sequences,
-        cfg=cfg,
-        active_tokenizer=active_tokenizer,
-        resolved_device=resolved_device,
-        style_uncond_id=style_uncond_id,
-        use_cfg=use_cfg,
-        has_sections=has_sections,
-        effective_auto_ending=effective_auto_ending,
-        section_token_id=section_token_id,
-        auto_arc=auto_arc,
-        prefix_len=prefix_len,
-        ts_start=ts_start,
-        ts_end=ts_end,
-        step_ms=step_ms,
-        consecutive_ts=consecutive_ts,
-        elapsed_ms=elapsed_ms,
-        target_duration_ms=target_duration_ms,
-        has_live_countdown=has_live_countdown,
-        base_forbidden=base_forbidden,
-        forbidden_with_eos=forbidden_with_eos,
-        generator=generator,
-    )
-
-
-def _generate_batch_sequences(
-    *,
-    model: PianoTransformer,
-    sequences: torch.Tensor,
-    cfg: GenerationConfig,
-    active_tokenizer: PianoTokenizer,
-    resolved_device: torch.device,
-    style_uncond_id: int,
-    use_cfg: bool,
-    has_sections: bool,
-    effective_auto_ending: bool,
-    section_token_id: int | None,
-    auto_arc: bool,
-    prefix_len: int,
-    ts_start: int,
-    ts_end: int,
-    step_ms: int,
-    consecutive_ts: torch.Tensor | None,
-    elapsed_ms: torch.Tensor | None,
-    target_duration_ms: float | None,
-    has_live_countdown: bool,
-    base_forbidden: tuple[int, ...],
-    forbidden_with_eos: tuple[int, ...],
-    generator: torch.Generator | None,
-) -> list[list[int]]:
     batch_size = sequences.size(0)
     max_seq_len = model.config.max_seq_len
     window_keep_len = min(max_seq_len, max(prefix_len + 1, max_seq_len // 2))
     tail_start = max(prefix_len, sequences.size(1) - (max_seq_len - prefix_len))
     finished = torch.zeros(batch_size, dtype=torch.bool, device=resolved_device)
     end_lengths = torch.full((batch_size,), -1, dtype=torch.long, device=resolved_device)
-
-    current_section_ids = (
-        torch.full((batch_size,), section_token_id, dtype=torch.long, device=resolved_device)
-        if section_token_id is not None
-        else None
-    )
-    countdown_schedule = active_tokenizer.countdown_schedule_ms if has_live_countdown else ()
-    next_cd_idx = len(countdown_schedule)
-    if has_live_countdown and countdown_schedule:
-        assert batch_size == 1 and target_duration_ms is not None and elapsed_ms is not None
-        initial_remaining_ms = target_duration_ms - float(elapsed_ms[0].item())
-        next_cd_idx = 0
-        while (
-            next_cd_idx < len(countdown_schedule) - 1
-            and initial_remaining_ms < countdown_schedule[next_cd_idx][1]
-        ):
-            next_cd_idx += 1
 
     active_cfg = use_cfg
     kv_cache: KVCache | None = None
@@ -972,62 +748,6 @@ def _generate_batch_sequences(
                 active_cfg = False
                 if kv_cache is not None:
                     kv_cache = [(k[:batch_size], v[:batch_size]) for k, v in kv_cache]
-
-            if has_live_countdown and not bool(finished[0].item()):
-                assert target_duration_ms is not None and elapsed_ms is not None
-                remaining_ms = target_duration_ms - float(elapsed_ms[0].item())
-                while (
-                    next_cd_idx < len(countdown_schedule)
-                    and remaining_ms <= countdown_schedule[next_cd_idx][1]
-                ):
-                    cd_token_id = countdown_schedule[next_cd_idx][0]
-                    cd_col = torch.full(
-                        (1, 1), cd_token_id, dtype=torch.long, device=resolved_device
-                    )
-                    sequences = torch.cat([sequences, cd_col], dim=1)
-                    next_cd_idx += 1
-
-            if has_sections and effective_auto_ending:
-                assert section_token_id is not None and current_section_ids is not None
-                if target_duration_ms is not None:
-                    assert elapsed_ms is not None
-                    desired_list = [
-                        _target_section_for_duration(
-                            int(elapsed_ms[row_idx].item()),
-                            target_duration_ms=target_duration_ms,
-                            base_section_id=section_token_id,
-                            auto_ending=True,
-                            target_ending_ratio=cfg.target_ending_ratio,
-                            auto_arc=auto_arc,
-                            tokenizer=active_tokenizer,
-                        )
-                        for row_idx in range(batch_size)
-                    ]
-                    desired_section_ids = torch.tensor(
-                        desired_list, dtype=torch.long, device=resolved_device
-                    )
-                    desired_section_ids = torch.where(
-                        finished, current_section_ids, desired_section_ids
-                    )
-                else:
-                    desired_id = _target_section_for_step(
-                        step,
-                        max_new_tokens=cfg.max_new_tokens,
-                        base_section_id=section_token_id,
-                        auto_ending=True,
-                        target_ending_ratio=cfg.target_ending_ratio,
-                        auto_arc=auto_arc,
-                        tokenizer=active_tokenizer,
-                    )
-                    desired_section_ids = torch.where(
-                        finished,
-                        current_section_ids,
-                        torch.full_like(current_section_ids, desired_id),
-                    )
-                if bool((desired_section_ids != current_section_ids).any().item()):
-                    sequences[:, 1] = desired_section_ids
-                    current_section_ids = desired_section_ids
-                    kv_cache = None
 
             window_len = prefix_len + (sequences.size(1) - tail_start)
             if window_len > max_seq_len:
@@ -1121,17 +841,26 @@ def _generate_batch_sequences(
                         is_ts, consecutive_ts + 1, torch.zeros_like(consecutive_ts)
                     )
                 if elapsed_ms is not None:
-                    elapsed_ms = elapsed_ms + torch.where(
-                        is_ts, (sampled_ids - ts_start + 1) * step_ms, 0
-                    )
+                    assert ts_bins_ms is not None
+                    bin_indices = (sampled_ids - ts_start).clamp(0, ts_bins_ms.numel() - 1)
+                    elapsed_ms = elapsed_ms + torch.where(is_ts, ts_bins_ms[bin_indices], 0)
 
-            if cfg.allow_eos:
-                newly_finished = (~finished) & (next_tokens.squeeze(1) == cfg.eos_token_id)
-                if bool(newly_finished.any().item()):
-                    end_lengths = torch.where(newly_finished, sequences.size(1), end_lengths)
-                    finished = finished | newly_finished
-                if bool(finished.all().item()):
-                    break
+            reached_eos = (
+                (next_tokens.squeeze(1) == cfg.eos_token_id)
+                if cfg.allow_eos
+                else torch.zeros(batch_size, dtype=torch.bool, device=resolved_device)
+            )
+            reached_target_duration = (
+                (elapsed_ms >= target_duration_ms) & (step + 1 >= cfg.min_new_tokens)
+                if (elapsed_ms is not None and target_duration_ms is not None)
+                else torch.zeros(batch_size, dtype=torch.bool, device=resolved_device)
+            )
+            newly_finished = (~finished) & (reached_eos | reached_target_duration)
+            if bool(newly_finished.any().item()):
+                end_lengths = torch.where(newly_finished, sequences.size(1), end_lengths)
+                finished = finished | newly_finished
+            if bool(finished.all().item()):
+                break
     finally:
         if was_training:
             model.train()

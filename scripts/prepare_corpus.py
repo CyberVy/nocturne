@@ -1,4 +1,4 @@
-"""Build leak-free multi-corpus v2 uint16 token shards (MAESTRO + ATEPP + Aria-MIDI)."""
+"""Build leak-free multi-corpus v3 uint16 token shards (MAESTRO + ATEPP + Aria-MIDI)."""
 
 from __future__ import annotations
 
@@ -41,7 +41,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "Ingest, quality-filter, deduplicate against MAESTRO val/test, and tokenize "
-            "MAESTRO + ATEPP + Aria-MIDI into standard v2 uint16 shards (305-token LENGTH_* layout)."
+            "MAESTRO + ATEPP + Aria-MIDI into v3 uint16 shards "
+            "(262-token Top-80 composer + LENGTH_* layout)."
         )
     )
     parser.add_argument(
@@ -72,7 +73,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--output-dir",
         type=Path,
         default=Path("data/tokens_multi"),
-        help="Destination directory for v2 uint16 shards and metadata.json (default: data/tokens_multi).",
+        help="Destination directory for v3 uint16 shards and metadata.json (default: data/tokens_multi).",
     )
     parser.add_argument(
         "--report-path",
@@ -203,10 +204,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional cap on scanned Aria-MIDI tracks before tokenization.",
     )
     parser.add_argument(
-        "--max-aria-other",
+        "--max-aria-uncond",
         type=int,
         default=None,
-        help="Optional post-filter cap on Aria-MIDI COMPOSER_OTHER pieces.",
+        help="Optional post-filter cap on Aria-MIDI STYLE_UNCOND pieces.",
     )
     parser.add_argument(
         "--target-train-tokens",
@@ -214,7 +215,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Optional soft total token budget for merged train split "
-            "(preserves MAESTRO -> ATEPP -> Aria named -> Aria other)."
+            "(preserves MAESTRO -> ATEPP -> Aria named -> Aria STYLE_UNCOND)."
         ),
     )
 
@@ -249,6 +250,7 @@ def _print_summary_report(report: dict[str, Any]) -> None:
         le_12k = split_info["complete_le_12288"]
         le_4k = split_info["complete_le_4096"]
         named = split_info["named_composer_share"]
+        uncond = split_info["uncond_style_share"]
         print(
             f"  {split_name:<10}: {split_info['num_sequences']:>6,} seqs | "
             f"{split_info['total_tokens']:>12,} tok | "
@@ -256,7 +258,7 @@ def _print_summary_report(report: dict[str, Any]) -> None:
             f"{split_info['total_duration_hours']:>6.1f}h | "
             f"<=12k={le_12k['count']:,} ({le_12k['ratio'] * 100:.1f}%) | "
             f"<=4k={le_4k['count']:,} ({le_4k['ratio'] * 100:.1f}%) | "
-            f"named={named['ratio'] * 100:.1f}%",
+            f"named={named['ratio'] * 100:.1f}% uncond={uncond['ratio'] * 100:.1f}%",
             flush=True,
         )
 
@@ -316,7 +318,7 @@ def _print_summary_report(report: dict[str, Any]) -> None:
 
 
 def prepare_corpus(args: argparse.Namespace) -> dict[str, Any]:
-    """Run full multi-corpus scanning, filtering, dedup, tokenization, and v2 shard export."""
+    """Run full multi-corpus scanning, filtering, dedup, tokenization, and v3 shard export."""
     total_start = time.perf_counter()
     tokenizer = create_corpus_tokenizer()
     quality_config = QualityFilterConfig(
@@ -501,15 +503,15 @@ def prepare_corpus(args: argparse.Namespace) -> dict[str, Any]:
             flush=True,
         )
 
-    # 5. Optional post-filter capping (--max-aria-other / --target-train-tokens).
+    # 5. Optional post-filter capping (--max-aria-uncond / --target-train-tokens).
     train_pieces, cap_drops = apply_train_selection_caps(
         train_pieces,
-        max_aria_other=args.max_aria_other,
+        max_aria_uncond=args.max_aria_uncond,
         target_train_tokens=args.target_train_tokens,
         seed=args.seed,
     )
     for reason, count in cap_drops.items():
-        if reason == "cap_aria_other":
+        if reason == "cap_aria_uncond":
             drop_reasons_by_source.setdefault("aria", Counter())[reason] += count
         elif reason.startswith("cap_target_tokens:"):
             src = reason.split(":", 1)[1]
@@ -565,7 +567,7 @@ def prepare_corpus(args: argparse.Namespace) -> dict[str, Any]:
             "filter_maestro_train": bool(args.filter_maestro_train),
             "dedup_mode": args.dedup_mode,
             "canonical_title_dedup": check_canonical_title,
-            "max_aria_other": args.max_aria_other,
+            "max_aria_uncond": args.max_aria_uncond,
             "target_train_tokens": args.target_train_tokens,
             "complete_piece_max_tokens": COMPLETE_PIECE_MAX_TOKENS,
             "workers": args.workers,
