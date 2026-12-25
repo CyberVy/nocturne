@@ -19,6 +19,7 @@ DEFAULT_LATEST_FILE = "latest.pt"
 DEFAULT_REMOTE_SUBDIR = "nocturne"
 REMOTE_DIR_ENV_VAR = "NOCTURNE_REMOTE_DIR"
 TERMINAL_TASK_STATES = ("completed", "failed", "killed", "exited", "canceled", "cancelled", "error")
+SCRIPT_DIR = Path(__file__).resolve().parent
 
 
 def _run_cmd(cmd: list[str], timeout: int = 300) -> tuple[int, str, str]:
@@ -164,8 +165,12 @@ def _has_remote_updates(
     remote_files: dict[str, dict[str, int]],
     local_run_dir: Path,
     watch_files: list[str],
+    *,
+    hf_target: dict[str, str] | None = None,
 ) -> bool:
     state = _load_sync_state(local_run_dir / ".sync_state.json")
+    if hf_target is not None and state.get("_hf_target") != hf_target:
+        return bool(remote_files)
     for name in watch_files:
         info = remote_files.get(name)
         if info is None:
@@ -178,6 +183,107 @@ def _has_remote_updates(
         ):
             return True
     return False
+
+
+def _run_helper(cmd: list[str], label: str) -> None:
+    proc = subprocess.run(cmd, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"{label} failed with exit code {proc.returncode}")
+
+
+def _sync_via_hf(
+    rexec_bin: str,
+    remote_dir: str,
+    run_rel: str,
+    remote_run_dir: str,
+    local_run_dir: Path,
+    filenames: list[str],
+    *,
+    hf_repo: str,
+    hf_subpath: str,
+    include_latest: bool,
+    force: bool,
+    dry_run: bool,
+    quiet_if_unchanged: bool = False,
+) -> list[str]:
+    remote_files = _probe_remote_files(rexec_bin, remote_run_dir, filenames)
+    if not remote_files:
+        if not quiet_if_unchanged:
+            print(
+                f"\n=== HF BACKUP SYNC ({remote_run_dir} -> {hf_repo}/{hf_subpath or '(root)'} "
+                f"-> {local_run_dir}) ===",
+                flush=True,
+            )
+            print("No matching files found on remote yet.", flush=True)
+        return []
+
+    hf_target = {"repo": hf_repo, "subpath": hf_subpath.strip("/")}
+    local_run_dir.mkdir(parents=True, exist_ok=True)
+    state_path = local_run_dir / ".sync_state.json"
+    needs_sync = force or _has_remote_updates(
+        remote_files, local_run_dir, filenames, hf_target=hf_target
+    )
+    if not needs_sync:
+        if not quiet_if_unchanged:
+            print(
+                f"\n=== HF BACKUP SYNC ({hf_repo}/{hf_target['subpath'] or '(root)'}) ===",
+                flush=True,
+            )
+            print("All tracked files unchanged on remote and synced with Hugging Face.", flush=True)
+        return []
+
+    present = [name for name in filenames if name in remote_files]
+    print(
+        f"\n=== HF BACKUP SYNC ({remote_run_dir} -> {hf_repo}/{hf_target['subpath'] or '(root)'} "
+        f"-> {local_run_dir}) ===",
+        flush=True,
+    )
+    if dry_run:
+        print(f"  [plan] remote -> HF push: {', '.join(present)}", flush=True)
+        print(f"  [plan] HF -> local pull: {', '.join(present)}", flush=True)
+        return []
+
+    push_cmd = [
+        sys.executable,
+        "-u",
+        str(SCRIPT_DIR / "remote_run.py"),
+        "hf-push-ckpt",
+        "--repo",
+        hf_repo,
+        "--run-dir",
+        run_rel,
+        "--path-in-repo",
+        hf_target["subpath"],
+        "--remote-dir",
+        remote_dir,
+        "--no-sync",
+    ]
+    pull_cmd = [
+        sys.executable,
+        "-u",
+        str(SCRIPT_DIR / "hf_sync.py"),
+        "pull-ckpt",
+        "--repo",
+        hf_repo,
+        "--run-dir",
+        str(local_run_dir),
+        "--path-in-repo",
+        hf_target["subpath"],
+        "--force",
+    ]
+    if include_latest:
+        push_cmd.append("--include-latest")
+        pull_cmd.append("--include-latest")
+
+    _run_helper(push_cmd, "remote HF checkpoint push")
+    _run_helper(pull_cmd, "local HF checkpoint pull")
+
+    state = _load_sync_state(state_path)
+    for name in present:
+        state[name] = remote_files[name]
+    state["_hf_target"] = hf_target
+    _save_sync_state(state_path, state)
+    return present
 
 
 def _sync_files(
@@ -362,26 +468,48 @@ def build_parser() -> argparse.ArgumentParser:
             "updates on remote (matches --save-interval, e.g. every 500 steps)."
         ),
     )
+    parser.add_argument(
+        "--hf-repo",
+        default=None,
+        help=(
+            "Optional Hugging Face model repo (e.g., eramth/nocturne). When set, pushes "
+            "checkpoints directly from remote -> HF and pulls the exact same snapshot HF -> local."
+        ),
+    )
+    parser.add_argument(
+        "--hf-subpath",
+        default="",
+        help="Subdirectory inside --hf-repo (e.g., large-s1-ctx2048).",
+    )
     return parser
 
 
 def _watch_loop(
     args: argparse.Namespace,
     rexec_bin: str,
+    remote_dir: str,
+    run_rel: str,
     remote_run_dir: str,
     local_run_dir: Path,
     filenames: list[str],
 ) -> int:
     poll_sec = max(10, int(args.poll_interval))
+    retry_sec = min(poll_sec, 300)
     trigger_files = (
         [f for f in ("latest.pt", "best_inference.pt") if f in filenames]
         if args.on_ckpt_change
         else filenames
     )
+    hf_target = (
+        {"repo": args.hf_repo, "subpath": args.hf_subpath.strip("/")}
+        if args.hf_repo
+        else None
+    )
+    hf_label = f", hf={args.hf_repo}/{args.hf_subpath.strip('/')}" if args.hf_repo else ""
     print(
         f"[{_timestamp()}] Watching {remote_run_dir} -> {local_run_dir} "
         f"(poll={poll_sec}s, files={','.join(filenames)}, "
-        f"trigger={','.join(trigger_files)}, task={args.task_id or 'none'})",
+        f"trigger={','.join(trigger_files)}, task={args.task_id or 'none'}{hf_label})",
         flush=True,
     )
 
@@ -389,28 +517,46 @@ def _watch_loop(
         while True:
             task_finished = False
             task_status_line = ""
+            sleep_sec = poll_sec
             try:
                 if args.task_id:
                     task_finished, task_status_line = _query_task_state(rexec_bin, args.task_id)
 
                 remote_files = _probe_remote_files(rexec_bin, remote_run_dir, filenames)
                 should_sync = task_finished or _has_remote_updates(
-                    remote_files, local_run_dir, trigger_files
+                    remote_files, local_run_dir, trigger_files, hf_target=hf_target
                 )
                 if should_sync:
-                    synced = _sync_files(
-                        rexec_bin,
-                        remote_run_dir,
-                        local_run_dir,
-                        filenames,
-                        force=False,
-                        dry_run=args.dry_run,
-                        pull_timeout=args.pull_timeout,
-                        quiet_if_unchanged=True,
-                    )
+                    if args.hf_repo:
+                        synced = _sync_via_hf(
+                            rexec_bin,
+                            remote_dir,
+                            run_rel,
+                            remote_run_dir,
+                            local_run_dir,
+                            filenames,
+                            hf_repo=args.hf_repo,
+                            hf_subpath=args.hf_subpath,
+                            include_latest=args.include_latest,
+                            force=False,
+                            dry_run=args.dry_run,
+                            quiet_if_unchanged=True,
+                        )
+                    else:
+                        synced = _sync_files(
+                            rexec_bin,
+                            remote_run_dir,
+                            local_run_dir,
+                            filenames,
+                            force=False,
+                            dry_run=args.dry_run,
+                            pull_timeout=args.pull_timeout,
+                            quiet_if_unchanged=True,
+                        )
                     if synced:
+                        target_note = f" (local + HF {args.hf_repo})" if args.hf_repo else ""
                         print(
-                            f"[{_timestamp()}] Backed up: {', '.join(synced)}",
+                            f"[{_timestamp()}] Backed up{target_note}: {', '.join(synced)}",
                             flush=True,
                         )
                         _summarize_metrics(local_run_dir)
@@ -422,9 +568,10 @@ def _watch_loop(
                     )
                     return 0
             except RuntimeError as exc:
-                print(f"[{_timestamp()}] [warn] {exc}; retrying in {poll_sec}s", flush=True)
+                sleep_sec = retry_sec
+                print(f"[{_timestamp()}] [warn] {exc}; retrying in {sleep_sec}s", flush=True)
 
-            time.sleep(poll_sec)
+            time.sleep(sleep_sec)
     except KeyboardInterrupt:
         print(f"\n[{_timestamp()}] Watch stopped by user.", flush=True)
         return 0
@@ -444,22 +591,39 @@ def main(argv: list[str] | None = None) -> int:
         filenames.append(DEFAULT_LATEST_FILE)
 
     if args.watch:
-        return _watch_loop(args, rexec_bin, remote_run_dir, local_run_dir, filenames)
+        return _watch_loop(
+            args, rexec_bin, remote_dir, run_rel, remote_run_dir, local_run_dir, filenames
+        )
 
     if args.task_id:
         _inspect_task(rexec_bin, args.task_id, args.tail)
     if not args.no_gpu:
         _inspect_gpu(rexec_bin)
 
-    _sync_files(
-        rexec_bin,
-        remote_run_dir,
-        local_run_dir,
-        filenames,
-        force=args.force,
-        dry_run=args.dry_run,
-        pull_timeout=args.pull_timeout,
-    )
+    if args.hf_repo:
+        _sync_via_hf(
+            rexec_bin,
+            remote_dir,
+            run_rel,
+            remote_run_dir,
+            local_run_dir,
+            filenames,
+            hf_repo=args.hf_repo,
+            hf_subpath=args.hf_subpath,
+            include_latest=args.include_latest,
+            force=args.force,
+            dry_run=args.dry_run,
+        )
+    else:
+        _sync_files(
+            rexec_bin,
+            remote_run_dir,
+            local_run_dir,
+            filenames,
+            force=args.force,
+            dry_run=args.dry_run,
+            pull_timeout=args.pull_timeout,
+        )
     _summarize_metrics(local_run_dir)
     return 0
 

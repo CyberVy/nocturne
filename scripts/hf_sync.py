@@ -76,11 +76,15 @@ def _join_repo_path(prefix: str, filename: str) -> str:
     return f"{clean_prefix}/{filename}" if clean_prefix else filename
 
 
-def _materialize_file(cached_path: Path, dest_path: Path) -> None:
+def _materialize_file(cached_path: Path, dest_path: Path, *, move_source: bool = False) -> None:
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = dest_path.with_name(f".{dest_path.name}.part")
     tmp_path.unlink(missing_ok=True)
-    shutil.copy2(cached_path, tmp_path)
+    if move_source:
+        shutil.move(str(cached_path.resolve()), str(tmp_path))
+    else:
+        shutil.copy2(cached_path, tmp_path)
+    tmp_path.chmod(0o644)
     os.replace(tmp_path, dest_path)
 
 
@@ -261,29 +265,33 @@ def cmd_pull_data(args: argparse.Namespace) -> int:
         f"Downloading corpus from datasets/{args.repo}/{path_in_repo or '(root)'} -> {local_dir}",
         flush=True,
     )
-    for filename in TOKEN_SHARD_FILES:
-        remote_rel = _join_repo_path(path_in_repo, filename)
-        dest_file = local_dir / filename
-        if not args.force and dest_file.is_file() and dest_file.stat().st_size > 0:
-            print(f"  [skip] {filename} (already present locally)", flush=True)
-            continue
-        try:
-            cached = Path(
-                hf_hub_download(
-                    repo_id=args.repo,
-                    repo_type="dataset",
-                    filename=remote_rel,
-                    revision=args.revision,
-                    token=token,
-                )
-            )
-        except (hf_http_error, OSError) as exc:
-            if filename in OPTIONAL_DATA_FILES:
-                print(f"  [skip] {filename} (optional, not found in repo)", flush=True)
+    with tempfile.TemporaryDirectory(prefix=".hf_cache_", dir=local_dir) as tmp_cache:
+        for filename in TOKEN_SHARD_FILES:
+            remote_rel = _join_repo_path(path_in_repo, filename)
+            dest_file = local_dir / filename
+            if not args.force and dest_file.is_file() and dest_file.stat().st_size > 0:
+                print(f"  [skip] {filename} (already present locally)", flush=True)
                 continue
-            raise RuntimeError(f"Failed downloading {remote_rel} from {args.repo}: {exc}") from exc
-        _materialize_file(cached, dest_file)
-        print(f"  [ok]   {filename} ({dest_file.stat().st_size / 1e6:.2f} MB)", flush=True)
+            try:
+                cached = Path(
+                    hf_hub_download(
+                        repo_id=args.repo,
+                        repo_type="dataset",
+                        filename=remote_rel,
+                        revision=args.revision,
+                        token=token,
+                        cache_dir=tmp_cache,
+                    )
+                )
+            except (hf_http_error, OSError) as exc:
+                if filename in OPTIONAL_DATA_FILES:
+                    print(f"  [skip] {filename} (optional, not found in repo)", flush=True)
+                    continue
+                raise RuntimeError(
+                    f"Failed downloading {remote_rel} from {args.repo}: {exc}"
+                ) from exc
+            _materialize_file(cached, dest_file, move_source=True)
+            print(f"  [ok]   {filename} ({dest_file.stat().st_size / 1e6:.2f} MB)", flush=True)
 
     print(f"Dataset ready at {local_dir}", flush=True)
     return 0
@@ -360,29 +368,31 @@ def cmd_pull_ckpt(args: argparse.Namespace) -> int:
         flush=True,
     )
     pulled = 0
-    for filename in wanted:
-        remote_rel = _join_repo_path(path_in_repo, filename)
-        dest_file = run_dir / filename
-        if not args.force and dest_file.is_file() and dest_file.stat().st_size > 0:
-            print(f"  [skip] {filename} (already present locally)", flush=True)
-            pulled += 1
-            continue
-        try:
-            cached = Path(
-                hf_hub_download(
-                    repo_id=args.repo,
-                    repo_type="model",
-                    filename=remote_rel,
-                    revision=args.revision,
-                    token=token,
+    with tempfile.TemporaryDirectory(prefix=".hf_cache_", dir=run_dir) as tmp_cache:
+        for filename in wanted:
+            remote_rel = _join_repo_path(path_in_repo, filename)
+            dest_file = run_dir / filename
+            if not args.force and dest_file.is_file() and dest_file.stat().st_size > 0:
+                print(f"  [skip] {filename} (already present locally)", flush=True)
+                pulled += 1
+                continue
+            try:
+                cached = Path(
+                    hf_hub_download(
+                        repo_id=args.repo,
+                        repo_type="model",
+                        filename=remote_rel,
+                        revision=args.revision,
+                        token=token,
+                        cache_dir=tmp_cache,
+                    )
                 )
-            )
-        except (hf_http_error, OSError) as exc:
-            print(f"  [skip] {filename} (not available in repo: {exc})", flush=True)
-            continue
-        _materialize_file(cached, dest_file)
-        print(f"  [ok]   {filename} ({dest_file.stat().st_size / 1e6:.2f} MB)", flush=True)
-        pulled += 1
+            except (hf_http_error, OSError) as exc:
+                print(f"  [skip] {filename} (not available in repo: {exc})", flush=True)
+                continue
+            _materialize_file(cached, dest_file, move_source=True)
+            print(f"  [ok]   {filename} ({dest_file.stat().st_size / 1e6:.2f} MB)", flush=True)
+            pulled += 1
 
     if pulled == 0:
         raise RuntimeError(
