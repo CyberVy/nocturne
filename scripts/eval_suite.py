@@ -76,6 +76,8 @@ _SAMPLE_LINE_RE = re.compile(
 
 def _detect_gpu_ids(explicit_gpus: str | None) -> list[str | None]:
     if explicit_gpus is not None:
+        if explicit_gpus.strip().lower() == "cpu":
+            return ["cpu"]
         ids = [item.strip() for item in explicit_gpus.split(",") if item.strip()]
         return ids or [None]
     try:
@@ -118,7 +120,11 @@ def _run_gpu_worker(
 ) -> dict[str, dict[str, Any]]:
     env = os.environ.copy()
     env["PYTHONPATH"] = "."
-    if gpu_id is not None:
+    if gpu_id == "cpu":
+        env["CUDA_VISIBLE_DEVICES"] = ""
+        device_arg = "cpu"
+        log_path = output_dir / "gen_cpu.log"
+    elif gpu_id is not None:
         env["CUDA_VISIBLE_DEVICES"] = gpu_id
         device_arg = "cuda"
         log_path = output_dir / f"gen_gpu{gpu_id}.log"
@@ -284,7 +290,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--gpus",
         type=str,
         default=None,
-        help="Comma-separated GPU IDs (default: auto-detect all CUDA GPUs).",
+        help="Comma-separated GPU IDs, or 'cpu' to force CPU inference (default: auto-detect CUDA GPUs).",
     )
     parser.add_argument(
         "--max-new-tokens",

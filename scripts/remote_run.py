@@ -418,6 +418,134 @@ def cmd_setup_audio(args: argparse.Namespace) -> int:
     return 0
 
 
+def _auto_max_tokens_line(ckpt_rel: str) -> str:
+    return (
+        'MAX_TOK=$(python3 -c "import sys, torch; '
+        "c=torch.load(sys.argv[1], map_location='cpu', weights_only=False); "
+        "print(max(64, int(c.get('model_config', {}).get('max_seq_len', 2048)) - 8))\" "
+        f"{shlex.quote(ckpt_rel)})"
+    )
+
+
+def _push_optional_checkpoint(rexec_bin: str, remote_dir: str, ckpt_rel: str) -> None:
+    local_ckpt = Path(ckpt_rel)
+    if not local_ckpt.is_file():
+        raise RuntimeError(f"Local checkpoint not found: {local_ckpt}")
+    remote_ckpt = f"{remote_dir}/{ckpt_rel}"
+    _run([rexec_bin, "exec", f"mkdir -p {shlex.quote(str(Path(remote_ckpt).parent))}"])
+    print(f"Pushing checkpoint: {local_ckpt} -> {remote_ckpt}", flush=True)
+    _run([rexec_bin, "push", str(local_ckpt), remote_ckpt])
+
+
+def cmd_sample(args: argparse.Namespace) -> int:
+    rexec_bin = _require_rexec()
+    remote_dir = resolve_remote_dir(
+        args.remote_dir, rexec_bin, allow_offline_fallback=args.dry_run
+    )
+    ckpt_rel = args.checkpoint.strip("/")
+    out_rel = args.output_dir.strip("/")
+    remote_out_dir = f"{remote_dir}/{out_rel}"
+
+    styles = [s.strip() for s in args.style.split(",") if s.strip()]
+    if not styles:
+        raise RuntimeError("--style must specify at least one composer/style name")
+
+    lines = [
+        "set -euo pipefail",
+        f"cd {shlex.quote(remote_dir)}",
+        "export PYTHONPATH=.",
+        "export PYTHONUNBUFFERED=1",
+        f"mkdir -p {shlex.quote(out_rel)}",
+    ]
+    if args.device == "cpu":
+        lines.append('export CUDA_VISIBLE_DEVICES=""')
+    if args.max_new_tokens is None:
+        lines.append(_auto_max_tokens_line(ckpt_rel))
+
+    length_tag = args.length or "unspec"
+    for idx, style in enumerate(styles):
+        safe_style = style.lower().replace(" ", "_")
+        out_file = f"{out_rel}/{safe_style}_{length_tag}.mid"
+        gen_cmd = [
+            "python3",
+            "scripts/generate.py",
+            "--checkpoint",
+            ckpt_rel,
+            "--output",
+            out_file,
+            "--style",
+            style,
+            "--num-samples",
+            str(args.num_samples),
+            "--temperature",
+            str(args.temperature),
+            "--top-p",
+            str(args.top_p),
+            "--repetition-penalty",
+            str(args.repetition_penalty),
+            "--cfg-scale",
+            str(args.cfg_scale),
+            "--max-consecutive-time-shifts",
+            str(args.max_consecutive_time_shifts),
+            "--device",
+            args.device,
+        ]
+        if args.length is not None:
+            gen_cmd.extend(["--length", args.length])
+        if args.cfg_scale > 1.0 and args.cfg_max_tokens is not None:
+            gen_cmd.extend(["--cfg-max-tokens", str(args.cfg_max_tokens)])
+        if args.dry_multiplier > 0.0:
+            gen_cmd.extend(["--dry-multiplier", str(args.dry_multiplier)])
+        if args.seed is not None:
+            gen_cmd.extend(["--seed", str(args.seed + idx)])
+        if args.max_new_tokens is not None:
+            gen_cmd.extend(["--max-new-tokens", str(args.max_new_tokens)])
+        if args.extra_gen_args:
+            gen_cmd.extend(shlex.split(args.extra_gen_args))
+
+        gen_shell = " ".join(shlex.quote(tok) for tok in gen_cmd)
+        if args.max_new_tokens is None:
+            gen_shell += ' --max-new-tokens "$MAX_TOK"'
+        lines.append(gen_shell)
+
+    if args.render_mp3:
+        render_cmd = [
+            "python3",
+            "scripts/render.py",
+            out_rel,
+            "--mp3",
+            "--mp3-bitrate",
+            args.mp3_bitrate,
+        ]
+        if args.keep_wav:
+            render_cmd.append("--keep-wav")
+        lines.append(" ".join(shlex.quote(tok) for tok in render_cmd))
+
+    script_body = "\n".join(lines) + "\n"
+    if args.dry_run:
+        print("=== DRY RUN REMOTE SAMPLE SCRIPT ===")
+        print(script_body, end="")
+        return 0
+
+    if not args.no_sync:
+        cmd_sync(argparse.Namespace(remote_dir=remote_dir, skip_deps=False))
+    if args.push_checkpoint:
+        _push_optional_checkpoint(rexec_bin, remote_dir, ckpt_rel)
+    if args.render_mp3:
+        _ensure_remote_audio(rexec_bin, remote_dir)
+
+    print(f"Generating remote sample(s) -> {remote_out_dir}", flush=True)
+    _run([rexec_bin, "exec", "--timeout", str(args.timeout_ms), script_body])
+
+    if not args.no_pull:
+        local_out_dir = Path(args.local_dir) if args.local_dir else Path(out_rel)
+        local_out_dir.parent.mkdir(parents=True, exist_ok=True)
+        print(f"Pulling sample outputs: {remote_out_dir} -> {local_out_dir}", flush=True)
+        _run([rexec_bin, "pull", "-r", "-f", remote_out_dir, str(local_out_dir)])
+        print(f"Sample outputs ready at {local_out_dir}", flush=True)
+    return 0
+
+
 def cmd_eval(args: argparse.Namespace) -> int:
     rexec_bin = _require_rexec()
     remote_dir = resolve_remote_dir(
@@ -454,31 +582,18 @@ def cmd_eval(args: argparse.Namespace) -> int:
     if args.extra_eval_args:
         eval_cmd.extend(shlex.split(args.extra_eval_args))
 
-    # When --max-new-tokens is omitted, infer max_seq_len - 8 directly from the checkpoint.
-    auto_max_tokens_block = (
-        ""
-        if args.max_new_tokens is not None
-        else (
-            'MAX_TOK=$(python3 -c "import sys, torch; '
-            "c=torch.load(sys.argv[1], map_location='cpu', weights_only=False); "
-            "print(max(64, int(c.get('model_config', {}).get('max_seq_len', 2048)) - 8))\" "
-            f"{shlex.quote(ckpt_rel)})\n"
-        )
-    )
     eval_shell = " ".join(shlex.quote(tok) for tok in eval_cmd)
+    lines = [
+        "set -euo pipefail",
+        f"cd {shlex.quote(remote_dir)}",
+        "export PYTHONPATH=.",
+        "export PYTHONUNBUFFERED=1",
+    ]
     if args.max_new_tokens is None:
+        lines.append(_auto_max_tokens_line(ckpt_rel))
         eval_shell += ' --max-new-tokens "$MAX_TOK"'
-
-    script_body = "\n".join(
-        [
-            "set -euo pipefail",
-            f"cd {shlex.quote(remote_dir)}",
-            "export PYTHONPATH=.",
-            "export PYTHONUNBUFFERED=1",
-            auto_max_tokens_block.rstrip("\n"),
-            eval_shell,
-        ]
-    ).replace("\n\n", "\n") + "\n"
+    lines.append(eval_shell)
+    script_body = "\n".join(lines) + "\n"
 
     if args.dry_run:
         print("=== DRY RUN REMOTE EVAL SCRIPT ===")
@@ -489,13 +604,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         cmd_sync(argparse.Namespace(remote_dir=remote_dir, skip_deps=False))
 
     if args.push_checkpoint:
-        local_ckpt = Path(ckpt_rel)
-        if not local_ckpt.is_file():
-            raise RuntimeError(f"Local checkpoint not found: {local_ckpt}")
-        remote_ckpt = f"{remote_dir}/{ckpt_rel}"
-        _run([rexec_bin, "exec", f"mkdir -p {shlex.quote(str(Path(remote_ckpt).parent))}"])
-        print(f"Pushing checkpoint: {local_ckpt} -> {remote_ckpt}", flush=True)
-        _run([rexec_bin, "push", str(local_ckpt), remote_ckpt])
+        _push_optional_checkpoint(rexec_bin, remote_dir, ckpt_rel)
 
     if args.render_mp3:
         _ensure_remote_audio(rexec_bin, remote_dir)
@@ -880,6 +989,60 @@ def build_parser() -> argparse.ArgumentParser:
     p_audio.add_argument("--remote-dir", default=None, help=remote_dir_help)
     p_audio.add_argument("--no-sync", action="store_true")
     p_audio.set_defaults(func=cmd_setup_audio)
+
+    p_sample = sub.add_parser(
+        "sample",
+        help="Generate on-demand composer sample(s) on remote, render Salamander MP3, and pull locally.",
+    )
+    p_sample.add_argument("--remote-dir", default=None, help=remote_dir_help)
+    p_sample.add_argument(
+        "--checkpoint",
+        default=f"{DEFAULT_RUN_DIR}/best_inference.pt",
+        help="Checkpoint path relative to workspace root.",
+    )
+    p_sample.add_argument(
+        "--output-dir",
+        required=True,
+        help="Output directory relative to workspace root (e.g., outputs/sample_chopin).",
+    )
+    p_sample.add_argument("--local-dir", default=None, help="Override local pull destination.")
+    p_sample.add_argument(
+        "--style",
+        default="chopin",
+        help="Composer/style or comma-separated list (e.g., 'chopin' or 'chopin,debussy,liszt').",
+    )
+    p_sample.add_argument("--length", default="medium")
+    p_sample.add_argument("--num-samples", type=int, default=1)
+    p_sample.add_argument(
+        "--max-new-tokens",
+        type=int,
+        default=None,
+        help="Max new tokens per sample (default: infer checkpoint max_seq_len - 8).",
+    )
+    p_sample.add_argument("--temperature", type=float, default=0.92)
+    p_sample.add_argument("--top-p", type=float, default=0.95)
+    p_sample.add_argument("--repetition-penalty", type=float, default=1.05)
+    p_sample.add_argument("--cfg-scale", type=float, default=1.3)
+    p_sample.add_argument("--cfg-max-tokens", type=int, default=256)
+    p_sample.add_argument("--dry-multiplier", type=float, default=0.0)
+    p_sample.add_argument("--max-consecutive-time-shifts", type=int, default=4)
+    p_sample.add_argument("--seed", type=int, default=42)
+    p_sample.add_argument(
+        "--device",
+        default="auto",
+        help="Device on remote ('auto', 'cuda', or 'cpu' to avoid colliding with GPU training).",
+    )
+    p_sample.add_argument("--no-render-mp3", dest="render_mp3", action="store_false")
+    p_sample.set_defaults(render_mp3=True)
+    p_sample.add_argument("--mp3-bitrate", default="256k")
+    p_sample.add_argument("--keep-wav", action="store_true")
+    p_sample.add_argument("--push-checkpoint", action="store_true")
+    p_sample.add_argument("--no-sync", action="store_true")
+    p_sample.add_argument("--no-pull", action="store_true")
+    p_sample.add_argument("--timeout-ms", type=int, default=1800000)
+    p_sample.add_argument("--extra-gen-args", default="")
+    p_sample.add_argument("--dry-run", action="store_true")
+    p_sample.set_defaults(func=cmd_sample)
 
     p_eval = sub.add_parser(
         "eval",
