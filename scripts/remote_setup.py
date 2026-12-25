@@ -12,6 +12,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -223,7 +224,7 @@ def install_remote_deps(
 
     commands = [
         f"mkdir -p {shlex.quote(remote_dir)}",
-        "python3 -m pip install -q mido",
+        'python3 -c "import mido" 2>/dev/null || python3 -m pip install -q mido',
     ]
     if install_fluidsynth:
         commands.append(
@@ -237,12 +238,53 @@ def install_remote_deps(
         )
 
     full_cmd = " && ".join(commands)
-    code, out, err = _run_cmd(
-        [rexec_bin, "exec", "--timeout", str(timeout * 1000), full_cmd],
-        timeout=timeout,
-    )
-    if code != 0:
-        raise RuntimeError(f"remote install failed ({code}): {err or out}")
+    if not (install_fluidsynth or install_soundfont):
+        code, out, err = _run_cmd(
+            [rexec_bin, "exec", "--timeout", str(timeout * 1000), full_cmd],
+            timeout=timeout,
+        )
+        if code != 0:
+            raise RuntimeError(f"remote install failed ({code}): {err or out}")
+        return
+
+    code, out, err = _run_cmd([rexec_bin, "exec", "-d", full_cmd], timeout=60)
+    if code != 0 or not out.strip():
+        raise RuntimeError(f"failed submitting detached remote install ({code}): {err or out}")
+    task_id = out.strip().splitlines()[-1].strip()
+
+    deadline = time.monotonic() + max(60, timeout)
+    while time.monotonic() < deadline:
+        s_code, s_out, _ = _run_cmd([rexec_bin, "task", "status", task_id], timeout=30)
+        if s_code != 0:
+            time.sleep(10)
+            continue
+        status_line = next(
+            (ln.strip() for ln in s_out.splitlines() if ln.strip().lower().startswith("status")),
+            "",
+        )
+        exit_line = next(
+            (ln.strip() for ln in s_out.splitlines() if ln.strip().lower().startswith("exit")),
+            "",
+        )
+        low = status_line.lower()
+        if any(tok in low for tok in ("failed", "killed", "error", "canceled", "cancelled")):
+            _, log_out, log_err = _run_cmd([rexec_bin, "task", "logs", "--tail", "30", task_id])
+            raise RuntimeError(
+                f"remote install task {task_id} failed ({status_line} {exit_line}): "
+                f"{log_out or log_err}"
+            )
+        if any(tok in low for tok in ("completed", "succeeded", "done")) or (
+            "exited" in low and "running" not in low
+        ):
+            if exit_line and not exit_line.rstrip().endswith("0"):
+                _, log_out, log_err = _run_cmd([rexec_bin, "task", "logs", "--tail", "30", task_id])
+                raise RuntimeError(
+                    f"remote install task {task_id} exited non-zero ({exit_line}): "
+                    f"{log_out or log_err}"
+                )
+            return
+        time.sleep(10)
+    raise RuntimeError(f"remote install task {task_id} timed out after {timeout}s")
 
 
 def format_report(title: str, report: dict[str, Any]) -> str:

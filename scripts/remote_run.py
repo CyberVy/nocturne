@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 from pathlib import Path
 
 DEFAULT_REMOTE_SUBDIR = "nocturne"
@@ -265,6 +266,37 @@ def _ensure_remote_hf_pkg(rexec_bin: str) -> None:
     )
 
 
+def _run_detached_cmd(
+    rexec_bin: str,
+    remote_dir: str,
+    script_name: str,
+    shell_lines: list[str],
+    *,
+    label: str,
+    detach: bool = False,
+    poll_sec: int = 10,
+) -> str:
+    """Submit a bash task via `rexec exec -d` and optionally poll until completion."""
+    body = (
+        "\n".join(
+            [
+                "set -euo pipefail",
+                f"cd {shlex.quote(remote_dir)}",
+                "export PYTHONPATH=.",
+                "export PYTHONUNBUFFERED=1",
+                *shell_lines,
+            ]
+        )
+        + "\n"
+    )
+    task_id = _submit_detached_script(rexec_bin, remote_dir, script_name, body)
+    print(f"Submitted detached {label} task: {task_id}", flush=True)
+    print(f"  Live logs : rexec task logs -f {task_id}", flush=True)
+    if not detach:
+        _wait_remote_task(rexec_bin, task_id, poll_sec=poll_sec)
+    return task_id
+
+
 def cmd_hf_push_data(args: argparse.Namespace) -> int:
     rexec_bin = _require_rexec()
     remote_dir = resolve_remote_dir(args.remote_dir, rexec_bin)
@@ -291,8 +323,15 @@ def cmd_hf_push_data(args: argparse.Namespace) -> int:
     if args.commit_message:
         cmd.extend(["--commit-message", args.commit_message])
 
-    shell_cmd = f"cd {shlex.quote(remote_dir)} && " + " ".join(shlex.quote(tok) for tok in cmd)
-    _run([rexec_bin, "exec", "--timeout", "1800000", shell_cmd])
+    _run_detached_cmd(
+        rexec_bin,
+        remote_dir,
+        "hf_push_data.sh",
+        [" ".join(shlex.quote(tok) for tok in cmd)],
+        label="hf-push-data",
+        detach=args.detach,
+        poll_sec=args.poll_interval,
+    )
     return 0
 
 
@@ -321,8 +360,15 @@ def cmd_hf_pull_data(args: argparse.Namespace) -> int:
     if args.force:
         cmd.append("--force")
 
-    shell_cmd = f"cd {shlex.quote(remote_dir)} && " + " ".join(shlex.quote(tok) for tok in cmd)
-    _run([rexec_bin, "exec", "--timeout", "1800000", shell_cmd])
+    _run_detached_cmd(
+        rexec_bin,
+        remote_dir,
+        "hf_pull_data.sh",
+        [" ".join(shlex.quote(tok) for tok in cmd)],
+        label="hf-pull-data",
+        detach=args.detach,
+        poll_sec=args.poll_interval,
+    )
     return 0
 
 
@@ -354,8 +400,15 @@ def cmd_hf_push_ckpt(args: argparse.Namespace) -> int:
     if args.commit_message:
         cmd.extend(["--commit-message", args.commit_message])
 
-    shell_cmd = f"cd {shlex.quote(remote_dir)} && " + " ".join(shlex.quote(tok) for tok in cmd)
-    _run([rexec_bin, "exec", "--timeout", "1800000", shell_cmd])
+    _run_detached_cmd(
+        rexec_bin,
+        remote_dir,
+        "hf_push_ckpt.sh",
+        [" ".join(shlex.quote(tok) for tok in cmd)],
+        label="hf-push-ckpt",
+        detach=args.detach,
+        poll_sec=args.poll_interval,
+    )
     return 0
 
 
@@ -386,26 +439,53 @@ def cmd_hf_pull_ckpt(args: argparse.Namespace) -> int:
     if args.force:
         cmd.append("--force")
 
-    shell_cmd = f"cd {shlex.quote(remote_dir)} && " + " ".join(shlex.quote(tok) for tok in cmd)
-    _run([rexec_bin, "exec", "--timeout", "1800000", shell_cmd])
+    _run_detached_cmd(
+        rexec_bin,
+        remote_dir,
+        "hf_pull_ckpt.sh",
+        [" ".join(shlex.quote(tok) for tok in cmd)],
+        label="hf-pull-ckpt",
+        detach=args.detach,
+        poll_sec=args.poll_interval,
+    )
     return 0
 
 
-def _ensure_remote_audio(rexec_bin: str, remote_dir: str) -> None:
+def _ensure_remote_audio(
+    rexec_bin: str,
+    remote_dir: str,
+    *,
+    detach: bool = False,
+    poll_sec: int = 10,
+) -> None:
     """Idempotently ensure FluidSynth, ffmpeg, and Salamander Grand SF2 exist on remote."""
     quoted_dir = shlex.quote(remote_dir.rstrip("/"))
-    setup_cmd = " && ".join(
+    probe_cmd = (
+        f"cd {quoted_dir} && command -v fluidsynth >/dev/null 2>&1 && "
+        "command -v ffmpeg >/dev/null 2>&1 && "
+        "test -s data/soundfonts/SalamanderGrandPiano-V3+20200602.sf2 && echo READY || echo MISSING"
+    )
+    proc = _run([rexec_bin, "exec", probe_cmd], capture=True)
+    if proc.stdout.strip().endswith("READY"):
+        return
+
+    print(f"Installing remote FluidSynth + ffmpeg + Salamander SF2 in {remote_dir}...", flush=True)
+    _run_detached_cmd(
+        rexec_bin,
+        remote_dir,
+        "setup_audio.sh",
         [
             (
                 "(command -v fluidsynth >/dev/null 2>&1 && command -v ffmpeg >/dev/null 2>&1) || "
                 "(apt-get update -qq && DEBIAN_FRONTEND=noninteractive "
                 "apt-get install -y -qq fluidsynth fluid-soundfont-gm ffmpeg)"
             ),
-            f"cd {quoted_dir} && PYTHONPATH=. python3 scripts/render.py --download-soundfont",
-        ]
+            "python3 scripts/render.py --download-soundfont",
+        ],
+        label="setup-audio",
+        detach=detach,
+        poll_sec=poll_sec,
     )
-    print(f"Ensuring remote FluidSynth + ffmpeg + Salamander SF2 in {remote_dir}...", flush=True)
-    _run([rexec_bin, "exec", "--timeout", "900000", setup_cmd])
 
 
 def cmd_setup_audio(args: argparse.Namespace) -> int:
@@ -413,8 +493,14 @@ def cmd_setup_audio(args: argparse.Namespace) -> int:
     remote_dir = resolve_remote_dir(args.remote_dir, rexec_bin)
     if not args.no_sync:
         cmd_sync(argparse.Namespace(remote_dir=remote_dir, skip_deps=True))
-    _ensure_remote_audio(rexec_bin, remote_dir)
-    print("Remote audio environment ready.", flush=True)
+    _ensure_remote_audio(
+        rexec_bin,
+        remote_dir,
+        detach=args.detach,
+        poll_sec=args.poll_interval,
+    )
+    if not args.detach:
+        print("Remote audio environment ready.", flush=True)
     return 0
 
 
@@ -435,6 +521,87 @@ def _push_optional_checkpoint(rexec_bin: str, remote_dir: str, ckpt_rel: str) ->
     _run([rexec_bin, "exec", f"mkdir -p {shlex.quote(str(Path(remote_ckpt).parent))}"])
     print(f"Pushing checkpoint: {local_ckpt} -> {remote_ckpt}", flush=True)
     _run([rexec_bin, "push", str(local_ckpt), remote_ckpt])
+
+
+def _submit_detached_script(
+    rexec_bin: str,
+    remote_dir: str,
+    script_name: str,
+    script_body: str,
+) -> str:
+    """Push a bash script to remote and launch it as a detached rexec task (`exec -d`)."""
+    remote_tasks_dir = f"{remote_dir.rstrip('/')}/.remote_tasks"
+    _run([rexec_bin, "exec", f"mkdir -p {shlex.quote(remote_tasks_dir)}"])
+    remote_script = f"{remote_tasks_dir}/{script_name}"
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        local_script = Path(tmp_dir) / script_name
+        local_script.write_text(script_body, encoding="utf-8")
+        _run([rexec_bin, "push", str(local_script), remote_script])
+
+    proc = _run([rexec_bin, "exec", "-d", f"bash {shlex.quote(remote_script)}"], capture=True)
+    lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    if not lines:
+        raise RuntimeError("rexec exec -d returned no task ID")
+    return lines[-1]
+
+
+def _wait_remote_task(rexec_bin: str, task_id: str, *, poll_sec: int = 15) -> None:
+    """Poll a detached rexec task via short status checks until completion."""
+    success_states = ("completed", "succeeded", "done", "exited (0)")
+    failure_states = ("failed", "killed", "error", "canceled", "cancelled")
+
+    while True:
+        proc = subprocess.run(
+            [rexec_bin, "task", "status", task_id],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+            print(f"  [warn] task status check error ({detail}); retrying in {poll_sec}s", flush=True)
+            time.sleep(poll_sec)
+            continue
+
+        status_line = ""
+        exit_line = ""
+        for line in proc.stdout.splitlines():
+            stripped = line.strip()
+            low = stripped.lower()
+            if low.startswith("status"):
+                status_line = stripped
+            elif low.startswith("exit"):
+                exit_line = stripped
+
+        low_status = status_line.lower()
+        if any(tok in low_status for tok in failure_states):
+            logs = subprocess.run(
+                [rexec_bin, "task", "logs", "--tail", "40", task_id],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            tail = (logs.stdout or logs.stderr or "").strip()
+            raise RuntimeError(
+                f"Remote task {task_id} ended with {status_line} {exit_line}\n{tail}"
+            )
+
+        if any(tok in low_status for tok in success_states) or (
+            "exited" in low_status and "running" not in low_status
+        ):
+            logs = subprocess.run(
+                [rexec_bin, "task", "logs", "--tail", "40", task_id],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            if logs.stdout.strip():
+                print(logs.stdout.strip(), flush=True)
+            if exit_line and not exit_line.rstrip().endswith("0"):
+                raise RuntimeError(f"Remote task {task_id} failed ({status_line}, {exit_line})")
+            return
+
+        time.sleep(poll_sec)
 
 
 def cmd_sample(args: argparse.Namespace) -> int:
@@ -506,7 +673,14 @@ def cmd_sample(args: argparse.Namespace) -> int:
         gen_shell = " ".join(shlex.quote(tok) for tok in gen_cmd)
         if args.max_new_tokens is None:
             gen_shell += ' --max-new-tokens "$MAX_TOK"'
-        lines.append(gen_shell)
+        if args.skip_existing and args.num_samples == 1:
+            lines.append(
+                f"if [ -f {shlex.quote(out_file)} ]; then "
+                f"echo '[skip] {out_file} already exists'; "
+                f"else {gen_shell}; fi"
+            )
+        else:
+            lines.append(gen_shell)
 
     if args.render_mp3:
         render_cmd = [
@@ -534,8 +708,17 @@ def cmd_sample(args: argparse.Namespace) -> int:
     if args.render_mp3:
         _ensure_remote_audio(rexec_bin, remote_dir)
 
-    print(f"Generating remote sample(s) -> {remote_out_dir}", flush=True)
-    _run([rexec_bin, "exec", "--timeout", str(args.timeout_ms), script_body])
+    script_name = f"sample_{Path(out_rel).name}.sh"
+    task_id = _submit_detached_script(rexec_bin, remote_dir, script_name, script_body)
+    print(f"Submitted detached sample task: {task_id} -> {remote_out_dir}", flush=True)
+    print(f"  Live logs : rexec task logs -f {task_id}", flush=True)
+
+    if args.detach:
+        local_out_dir = Path(args.local_dir) if args.local_dir else Path(out_rel)
+        print(f"  Pull when done : rexec pull -r -f {remote_out_dir} {local_out_dir}", flush=True)
+        return 0
+
+    _wait_remote_task(rexec_bin, task_id, poll_sec=args.poll_interval)
 
     if not args.no_pull:
         local_out_dir = Path(args.local_dir) if args.local_dir else Path(out_rel)
@@ -609,8 +792,17 @@ def cmd_eval(args: argparse.Namespace) -> int:
     if args.render_mp3:
         _ensure_remote_audio(rexec_bin, remote_dir)
 
-    print(f"Running remote eval suite -> {remote_out_dir}", flush=True)
-    _run([rexec_bin, "exec", "--timeout", str(args.timeout_ms), script_body])
+    script_name = f"eval_{Path(out_rel).name}.sh"
+    task_id = _submit_detached_script(rexec_bin, remote_dir, script_name, script_body)
+    print(f"Submitted detached eval task: {task_id} -> {remote_out_dir}", flush=True)
+    print(f"  Live logs : rexec task logs -f {task_id}", flush=True)
+
+    if args.detach:
+        local_out_dir = Path(args.local_dir) if args.local_dir else Path(out_rel)
+        print(f"  Pull when done : rexec pull -r -f {remote_out_dir} {local_out_dir}", flush=True)
+        return 0
+
+    _wait_remote_task(rexec_bin, task_id, poll_sec=args.poll_interval)
 
     if not args.no_pull:
         local_out_dir = Path(args.local_dir) if args.local_dir else Path(out_rel)
@@ -936,6 +1128,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_hf_push_data.add_argument("--commit-message", default=None)
     p_hf_push_data.add_argument("--remote-dir", default=None, help=remote_dir_help)
     p_hf_push_data.add_argument("--no-sync", action="store_true")
+    p_hf_push_data.add_argument("--detach", action="store_true")
+    p_hf_push_data.add_argument("--poll-interval", type=int, default=10)
     p_hf_push_data.set_defaults(func=cmd_hf_push_data)
 
     p_hf_pull_data = sub.add_parser(
@@ -950,6 +1144,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_hf_pull_data.add_argument("--auth", action="store_true", help="Sync HF token for private repos.")
     p_hf_pull_data.add_argument("--remote-dir", default=None, help=remote_dir_help)
     p_hf_pull_data.add_argument("--no-sync", action="store_true")
+    p_hf_pull_data.add_argument("--detach", action="store_true")
+    p_hf_pull_data.add_argument("--poll-interval", type=int, default=10)
     p_hf_pull_data.set_defaults(func=cmd_hf_pull_data)
 
     p_hf_push_ckpt = sub.add_parser(
@@ -965,6 +1161,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_hf_push_ckpt.add_argument("--commit-message", default=None)
     p_hf_push_ckpt.add_argument("--remote-dir", default=None, help=remote_dir_help)
     p_hf_push_ckpt.add_argument("--no-sync", action="store_true")
+    p_hf_push_ckpt.add_argument("--detach", action="store_true")
+    p_hf_push_ckpt.add_argument("--poll-interval", type=int, default=10)
     p_hf_push_ckpt.set_defaults(func=cmd_hf_push_ckpt)
 
     p_hf_pull_ckpt = sub.add_parser(
@@ -980,6 +1178,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_hf_pull_ckpt.add_argument("--auth", action="store_true", help="Sync HF token for private repos.")
     p_hf_pull_ckpt.add_argument("--remote-dir", default=None, help=remote_dir_help)
     p_hf_pull_ckpt.add_argument("--no-sync", action="store_true")
+    p_hf_pull_ckpt.add_argument("--detach", action="store_true")
+    p_hf_pull_ckpt.add_argument("--poll-interval", type=int, default=10)
     p_hf_pull_ckpt.set_defaults(func=cmd_hf_pull_ckpt)
 
     p_audio = sub.add_parser(
@@ -988,6 +1188,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_audio.add_argument("--remote-dir", default=None, help=remote_dir_help)
     p_audio.add_argument("--no-sync", action="store_true")
+    p_audio.add_argument("--detach", action="store_true")
+    p_audio.add_argument("--poll-interval", type=int, default=10)
     p_audio.set_defaults(func=cmd_setup_audio)
 
     p_sample = sub.add_parser(
@@ -1032,6 +1234,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="auto",
         help="Device on remote ('auto', 'cuda', or 'cpu' to avoid colliding with GPU training).",
     )
+    p_sample.add_argument("--skip-existing", action="store_true")
     p_sample.add_argument("--no-render-mp3", dest="render_mp3", action="store_false")
     p_sample.set_defaults(render_mp3=True)
     p_sample.add_argument("--mp3-bitrate", default="256k")
@@ -1039,7 +1242,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_sample.add_argument("--push-checkpoint", action="store_true")
     p_sample.add_argument("--no-sync", action="store_true")
     p_sample.add_argument("--no-pull", action="store_true")
-    p_sample.add_argument("--timeout-ms", type=int, default=1800000)
+    p_sample.add_argument("--detach", action="store_true", help="Submit via exec -d and exit immediately.")
+    p_sample.add_argument("--poll-interval", type=int, default=15)
     p_sample.add_argument("--extra-gen-args", default="")
     p_sample.add_argument("--dry-run", action="store_true")
     p_sample.set_defaults(func=cmd_sample)
@@ -1078,7 +1282,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument("--push-checkpoint", action="store_true")
     p_eval.add_argument("--no-sync", action="store_true")
     p_eval.add_argument("--no-pull", action="store_true")
-    p_eval.add_argument("--timeout-ms", type=int, default=1800000)
+    p_eval.add_argument("--detach", action="store_true", help="Submit via exec -d and exit immediately.")
+    p_eval.add_argument("--poll-interval", type=int, default=15)
     p_eval.add_argument("--extra-eval-args", default="")
     p_eval.add_argument("--dry-run", action="store_true")
     p_eval.set_defaults(func=cmd_eval)
