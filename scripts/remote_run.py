@@ -16,6 +16,9 @@ DEFAULT_REMOTE_SUBDIR = "nocturne"
 REMOTE_DIR_ENV_VAR = "NOCTURNE_REMOTE_DIR"
 DEFAULT_TOKEN_DIR = "data/tokens_v3_multi"
 DEFAULT_RUN_DIR = "checkpoints/v3_large_s1_ctx2048"
+DEFAULT_HF_DATA_REPO = os.environ.get("NOCTURNE_HF_DATA_REPO", "eramth/nocturne-dataset")
+DEFAULT_HF_MODEL_REPO = os.environ.get("NOCTURNE_HF_MODEL_REPO", "eramth/nocturne")
+DEFAULT_HF_CKPT_SUBPATH = "large-s1-ctx2048"
 CODE_DIRS = ("nocturne", "scripts")
 TOKEN_SHARD_FILES = (
     "metadata.json",
@@ -224,6 +227,170 @@ def cmd_push_ckpt(args: argparse.Namespace) -> int:
     return 0
 
 
+def _ensure_remote_hf_auth(rexec_bin: str) -> None:
+    """Securely sync local HF token to remote ~/.cache/huggingface/token (chmod 600)."""
+    token = os.environ.get("HF_TOKEN", "").strip()
+    local_token_file = Path.home() / ".cache" / "huggingface" / "token"
+    if not token and local_token_file.is_file():
+        token = local_token_file.read_text(encoding="utf-8").strip()
+    if not token:
+        raise RuntimeError(
+            "No local HF token found in HF_TOKEN or ~/.cache/huggingface/token for remote push."
+        )
+
+    proc = _run([rexec_bin, "exec", 'printf "%s\\n" "$HOME"'], capture=True)
+    remote_home = proc.stdout.strip().splitlines()[-1].rstrip("/")
+    remote_cache_dir = f"{remote_home}/.cache/huggingface"
+    remote_token_file = f"{remote_cache_dir}/token"
+
+    _run([rexec_bin, "exec", f"mkdir -p {shlex.quote(remote_cache_dir)} && chmod 700 {shlex.quote(remote_cache_dir)}"])
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp_tok = Path(tmp_dir) / "token"
+        tmp_tok.write_text(token, encoding="utf-8")
+        os.chmod(tmp_tok, 0o600)
+        _run([rexec_bin, "push", str(tmp_tok), remote_token_file])
+    _run([rexec_bin, "exec", f"chmod 600 {shlex.quote(remote_token_file)}"])
+
+
+def _ensure_remote_hf_pkg(rexec_bin: str) -> None:
+    _run(
+        [
+            rexec_bin,
+            "exec",
+            (
+                'python3 -c "import huggingface_hub" 2>/dev/null || '
+                "python3 -m pip install -q huggingface-hub"
+            ),
+        ]
+    )
+
+
+def cmd_hf_push_data(args: argparse.Namespace) -> int:
+    rexec_bin = _require_rexec()
+    remote_dir = resolve_remote_dir(args.remote_dir, rexec_bin)
+    if not args.no_sync:
+        cmd_sync(argparse.Namespace(remote_dir=remote_dir, skip_deps=True))
+    _ensure_remote_hf_pkg(rexec_bin)
+    _ensure_remote_hf_auth(rexec_bin)
+
+    cmd = [
+        "python3",
+        "scripts/hf_sync.py",
+        "push-data",
+        "--repo",
+        args.repo,
+        "--local-dir",
+        args.token_dir,
+        "--path-in-repo",
+        args.path_in_repo,
+    ]
+    if args.private:
+        cmd.append("--private")
+    if args.skip_readme:
+        cmd.append("--skip-readme")
+    if args.commit_message:
+        cmd.extend(["--commit-message", args.commit_message])
+
+    shell_cmd = f"cd {shlex.quote(remote_dir)} && " + " ".join(shlex.quote(tok) for tok in cmd)
+    _run([rexec_bin, "exec", "--timeout", "1800000", shell_cmd])
+    return 0
+
+
+def cmd_hf_pull_data(args: argparse.Namespace) -> int:
+    rexec_bin = _require_rexec()
+    remote_dir = resolve_remote_dir(args.remote_dir, rexec_bin)
+    if not args.no_sync:
+        cmd_sync(argparse.Namespace(remote_dir=remote_dir, skip_deps=True))
+    _ensure_remote_hf_pkg(rexec_bin)
+    if args.auth:
+        _ensure_remote_hf_auth(rexec_bin)
+
+    cmd = [
+        "python3",
+        "scripts/hf_sync.py",
+        "pull-data",
+        "--repo",
+        args.repo,
+        "--local-dir",
+        args.token_dir,
+        "--path-in-repo",
+        args.path_in_repo,
+    ]
+    if args.revision:
+        cmd.extend(["--revision", args.revision])
+    if args.force:
+        cmd.append("--force")
+
+    shell_cmd = f"cd {shlex.quote(remote_dir)} && " + " ".join(shlex.quote(tok) for tok in cmd)
+    _run([rexec_bin, "exec", "--timeout", "1800000", shell_cmd])
+    return 0
+
+
+def cmd_hf_push_ckpt(args: argparse.Namespace) -> int:
+    rexec_bin = _require_rexec()
+    remote_dir = resolve_remote_dir(args.remote_dir, rexec_bin)
+    if not args.no_sync:
+        cmd_sync(argparse.Namespace(remote_dir=remote_dir, skip_deps=True))
+    _ensure_remote_hf_pkg(rexec_bin)
+    _ensure_remote_hf_auth(rexec_bin)
+
+    cmd = [
+        "python3",
+        "scripts/hf_sync.py",
+        "push-ckpt",
+        "--repo",
+        args.repo,
+        "--run-dir",
+        args.run_dir,
+        "--path-in-repo",
+        args.path_in_repo,
+    ]
+    if args.include_latest:
+        cmd.append("--include-latest")
+    if args.private:
+        cmd.append("--private")
+    if args.write_readme:
+        cmd.append("--write-readme")
+    if args.commit_message:
+        cmd.extend(["--commit-message", args.commit_message])
+
+    shell_cmd = f"cd {shlex.quote(remote_dir)} && " + " ".join(shlex.quote(tok) for tok in cmd)
+    _run([rexec_bin, "exec", "--timeout", "1800000", shell_cmd])
+    return 0
+
+
+def cmd_hf_pull_ckpt(args: argparse.Namespace) -> int:
+    rexec_bin = _require_rexec()
+    remote_dir = resolve_remote_dir(args.remote_dir, rexec_bin)
+    if not args.no_sync:
+        cmd_sync(argparse.Namespace(remote_dir=remote_dir, skip_deps=True))
+    _ensure_remote_hf_pkg(rexec_bin)
+    if args.auth:
+        _ensure_remote_hf_auth(rexec_bin)
+
+    cmd = [
+        "python3",
+        "scripts/hf_sync.py",
+        "pull-ckpt",
+        "--repo",
+        args.repo,
+        "--run-dir",
+        args.run_dir,
+        "--path-in-repo",
+        args.path_in_repo,
+    ]
+    if args.include_latest:
+        cmd.append("--include-latest")
+    if args.revision:
+        cmd.extend(["--revision", args.revision])
+    if args.force:
+        cmd.append("--force")
+
+    shell_cmd = f"cd {shlex.quote(remote_dir)} && " + " ".join(shlex.quote(tok) for tok in cmd)
+    _run([rexec_bin, "exec", "--timeout", "1800000", shell_cmd])
+    return 0
+
+
 def _ensure_remote_audio(rexec_bin: str, remote_dir: str) -> None:
     """Idempotently ensure FluidSynth, ffmpeg, and Salamander Grand SF2 exist on remote."""
     quoted_dir = shlex.quote(remote_dir.rstrip("/"))
@@ -357,6 +524,55 @@ def _build_remote_pipeline_script(args: argparse.Namespace, remote_dir: str) -> 
         "export PYTHONPATH=.",
         "export PYTHONUNBUFFERED=1",
     ]
+
+    if args.hf_data_repo:
+        meta_check = shlex.quote(f"{token_rel}/metadata.json")
+        pull_data_cmd = " ".join(
+            shlex.quote(tok)
+            for tok in [
+                "python3",
+                "scripts/hf_sync.py",
+                "pull-data",
+                "--repo",
+                args.hf_data_repo,
+                "--local-dir",
+                token_rel,
+                "--path-in-repo",
+                args.hf_data_subpath,
+            ]
+        )
+        lines.extend(
+            [
+                f"if [ ! -f {meta_check} ]; then",
+                f"  {pull_data_cmd}",
+                "fi",
+            ]
+        )
+
+    if args.hf_model_repo:
+        ckpt_check = shlex.quote(f"{run_rel}/latest.pt")
+        pull_ckpt_cmd = " ".join(
+            shlex.quote(tok)
+            for tok in [
+                "python3",
+                "scripts/hf_sync.py",
+                "pull-ckpt",
+                "--repo",
+                args.hf_model_repo,
+                "--run-dir",
+                run_rel,
+                "--path-in-repo",
+                args.hf_ckpt_subpath,
+                "--include-latest",
+            ]
+        )
+        lines.extend(
+            [
+                f"if [ ! -f {ckpt_check} ]; then",
+                f"  {pull_ckpt_cmd}",
+                "fi",
+            ]
+        )
 
     if args.prepare:
         meta_check = shlex.quote(f"{token_rel}/metadata.json")
@@ -495,6 +711,24 @@ def _build_remote_pipeline_script(args: argparse.Namespace, remote_dir: str) -> 
                 ]
             )
 
+        if args.hf_push_after and args.hf_model_repo:
+            push_ckpt_cmd = " ".join(
+                shlex.quote(tok)
+                for tok in [
+                    "python3",
+                    "scripts/hf_sync.py",
+                    "push-ckpt",
+                    "--repo",
+                    args.hf_model_repo,
+                    "--run-dir",
+                    run_rel,
+                    "--path-in-repo",
+                    args.hf_ckpt_subpath,
+                    "--include-latest",
+                ]
+            )
+            lines.append(push_ckpt_cmd)
+
     return "\n".join(lines) + "\n"
 
 
@@ -514,6 +748,10 @@ def cmd_launch(args: argparse.Namespace) -> int:
 
     if not args.no_sync:
         cmd_sync(argparse.Namespace(remote_dir=remote_dir, skip_deps=False))
+    if args.hf_data_repo or args.hf_model_repo:
+        _ensure_remote_hf_pkg(rexec_bin)
+    if args.hf_push_after and args.hf_model_repo:
+        _ensure_remote_hf_auth(rexec_bin)
 
     remote_script = f"{remote_dir}/run_pipeline.sh"
     with tempfile.TemporaryDirectory() as tmp_dir:
@@ -576,6 +814,64 @@ def build_parser() -> argparse.ArgumentParser:
         help="Also upload metrics.jsonl and train.log from --run-dir when present.",
     )
     p_push_ckpt.set_defaults(func=cmd_push_ckpt)
+
+    p_hf_push_data = sub.add_parser(
+        "hf-push-data",
+        help="Upload remote token shards directly from GPU host to Hugging Face dataset repo.",
+    )
+    p_hf_push_data.add_argument("--repo", default=DEFAULT_HF_DATA_REPO)
+    p_hf_push_data.add_argument("--token-dir", default=DEFAULT_TOKEN_DIR)
+    p_hf_push_data.add_argument("--path-in-repo", default="")
+    p_hf_push_data.add_argument("--private", action="store_true")
+    p_hf_push_data.add_argument("--skip-readme", action="store_true")
+    p_hf_push_data.add_argument("--commit-message", default=None)
+    p_hf_push_data.add_argument("--remote-dir", default=None, help=remote_dir_help)
+    p_hf_push_data.add_argument("--no-sync", action="store_true")
+    p_hf_push_data.set_defaults(func=cmd_hf_push_data)
+
+    p_hf_pull_data = sub.add_parser(
+        "hf-pull-data",
+        help="Download token shards directly onto GPU host from Hugging Face dataset repo.",
+    )
+    p_hf_pull_data.add_argument("--repo", default=DEFAULT_HF_DATA_REPO)
+    p_hf_pull_data.add_argument("--token-dir", default=DEFAULT_TOKEN_DIR)
+    p_hf_pull_data.add_argument("--path-in-repo", default="")
+    p_hf_pull_data.add_argument("--revision", default=None)
+    p_hf_pull_data.add_argument("--force", action="store_true")
+    p_hf_pull_data.add_argument("--auth", action="store_true", help="Sync HF token for private repos.")
+    p_hf_pull_data.add_argument("--remote-dir", default=None, help=remote_dir_help)
+    p_hf_pull_data.add_argument("--no-sync", action="store_true")
+    p_hf_pull_data.set_defaults(func=cmd_hf_pull_data)
+
+    p_hf_push_ckpt = sub.add_parser(
+        "hf-push-ckpt",
+        help="Upload remote checkpoints/logs directly from GPU host to Hugging Face model repo.",
+    )
+    p_hf_push_ckpt.add_argument("--repo", default=DEFAULT_HF_MODEL_REPO)
+    p_hf_push_ckpt.add_argument("--run-dir", default=DEFAULT_RUN_DIR)
+    p_hf_push_ckpt.add_argument("--path-in-repo", default=DEFAULT_HF_CKPT_SUBPATH)
+    p_hf_push_ckpt.add_argument("--include-latest", action="store_true")
+    p_hf_push_ckpt.add_argument("--private", action="store_true")
+    p_hf_push_ckpt.add_argument("--write-readme", action="store_true")
+    p_hf_push_ckpt.add_argument("--commit-message", default=None)
+    p_hf_push_ckpt.add_argument("--remote-dir", default=None, help=remote_dir_help)
+    p_hf_push_ckpt.add_argument("--no-sync", action="store_true")
+    p_hf_push_ckpt.set_defaults(func=cmd_hf_push_ckpt)
+
+    p_hf_pull_ckpt = sub.add_parser(
+        "hf-pull-ckpt",
+        help="Download checkpoints/logs directly onto GPU host from Hugging Face model repo.",
+    )
+    p_hf_pull_ckpt.add_argument("--repo", default=DEFAULT_HF_MODEL_REPO)
+    p_hf_pull_ckpt.add_argument("--run-dir", default=DEFAULT_RUN_DIR)
+    p_hf_pull_ckpt.add_argument("--path-in-repo", default=DEFAULT_HF_CKPT_SUBPATH)
+    p_hf_pull_ckpt.add_argument("--include-latest", action="store_true")
+    p_hf_pull_ckpt.add_argument("--revision", default=None)
+    p_hf_pull_ckpt.add_argument("--force", action="store_true")
+    p_hf_pull_ckpt.add_argument("--auth", action="store_true", help="Sync HF token for private repos.")
+    p_hf_pull_ckpt.add_argument("--remote-dir", default=None, help=remote_dir_help)
+    p_hf_pull_ckpt.add_argument("--no-sync", action="store_true")
+    p_hf_pull_ckpt.set_defaults(func=cmd_hf_pull_ckpt)
 
     p_audio = sub.add_parser(
         "setup-audio",
@@ -674,6 +970,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_launch.add_argument("--num-workers", type=int, default=2)
     p_launch.add_argument("--seed", type=int, default=42)
     p_launch.add_argument("--init-from", default=None)
+    p_launch.add_argument(
+        "--hf-data-repo",
+        default=None,
+        help="Optional HF dataset repo to auto-pull when --token-dir is missing on remote.",
+    )
+    p_launch.add_argument("--hf-data-subpath", default="")
+    p_launch.add_argument(
+        "--hf-model-repo",
+        default=None,
+        help="Optional HF model repo to auto-pull latest.pt when missing on remote.",
+    )
+    p_launch.add_argument("--hf-ckpt-subpath", default=DEFAULT_HF_CKPT_SUBPATH)
+    p_launch.add_argument(
+        "--hf-push-after",
+        action="store_true",
+        help="With --hf-model-repo, upload checkpoints/logs back to HF when training exits.",
+    )
     p_launch.add_argument("--extra-train-args", default="")
     p_launch.add_argument("--no-sync", action="store_true")
     p_launch.add_argument("--dry-run", action="store_true")
