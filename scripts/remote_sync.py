@@ -4,15 +4,21 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shlex
 import shutil
 import subprocess
 import sys
+import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 DEFAULT_COMPACT_FILES = ("metrics.jsonl", "train.log", "best_inference.pt")
 DEFAULT_LATEST_FILE = "latest.pt"
+DEFAULT_REMOTE_SUBDIR = "nocturne"
+REMOTE_DIR_ENV_VAR = "NOCTURNE_REMOTE_DIR"
+TERMINAL_TASK_STATES = ("completed", "failed", "killed", "exited", "canceled", "cancelled", "error")
 
 
 def _run_cmd(cmd: list[str], timeout: int = 300) -> tuple[int, str, str]:
@@ -36,6 +42,25 @@ def _require_rexec() -> str:
     if rexec_bin is None:
         raise RuntimeError("rexec CLI not found in PATH")
     return rexec_bin
+
+
+def _resolve_remote_dir(explicit: str | None, rexec_bin: str) -> str:
+    """Resolve remote workspace dir via --remote-dir > NOCTURNE_REMOTE_DIR > <remote pwd>/nocturne."""
+    if explicit:
+        return explicit.rstrip("/")
+    env_dir = os.environ.get(REMOTE_DIR_ENV_VAR, "").strip()
+    if env_dir:
+        return env_dir.rstrip("/")
+    code, out, err = _run_cmd([rexec_bin, "exec", "pwd"], timeout=30)
+    if code != 0:
+        raise RuntimeError(f"Failed resolving remote working directory ({code}): {err or out}")
+    lines = [line.strip() for line in out.splitlines() if line.strip()]
+    if not lines:
+        raise RuntimeError("Empty output from `rexec exec pwd`")
+    remote_pwd = lines[-1].rstrip("/")
+    if Path(remote_pwd).name == DEFAULT_REMOTE_SUBDIR:
+        return remote_pwd
+    return f"{remote_pwd}/{DEFAULT_REMOTE_SUBDIR}"
 
 
 def _inspect_task(rexec_bin: str, task_id: str, tail: int) -> None:
@@ -107,6 +132,54 @@ def _format_size(num_bytes: int) -> str:
     return f"{num_bytes} B"
 
 
+def _timestamp() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _query_task_state(rexec_bin: str, task_id: str) -> tuple[bool, str]:
+    """Return (is_finished, status_line) for a rexec detached task."""
+    code, out, err = _run_cmd([rexec_bin, "task", "status", task_id], timeout=30)
+    if code != 0:
+        detail = err or out or f"exit {code}"
+        lower = detail.lower()
+        if "not found" in lower or "no such task" in lower:
+            return True, detail
+        raise RuntimeError(f"Failed querying task {task_id}: {detail}")
+
+    status_line = ""
+    for line in out.splitlines():
+        stripped = line.strip()
+        if stripped.lower().startswith("status"):
+            status_line = stripped
+            break
+    if not status_line and out.splitlines():
+        status_line = out.splitlines()[0].strip()
+
+    lower_out = status_line.lower()
+    is_finished = any(token in lower_out for token in TERMINAL_TASK_STATES)
+    return is_finished, status_line
+
+
+def _has_remote_updates(
+    remote_files: dict[str, dict[str, int]],
+    local_run_dir: Path,
+    watch_files: list[str],
+) -> bool:
+    state = _load_sync_state(local_run_dir / ".sync_state.json")
+    for name in watch_files:
+        info = remote_files.get(name)
+        if info is None:
+            continue
+        local_file = local_run_dir / name
+        if (
+            state.get(name) != info
+            or not local_file.is_file()
+            or local_file.stat().st_size != info["size"]
+        ):
+            return True
+    return False
+
+
 def _sync_files(
     rexec_bin: str,
     remote_run_dir: str,
@@ -116,21 +189,29 @@ def _sync_files(
     force: bool,
     dry_run: bool,
     pull_timeout: int,
-) -> None:
-    print(f"\n=== BACKUP SYNC ({remote_run_dir} -> {local_run_dir}) ===")
+    quiet_if_unchanged: bool = False,
+) -> list[str]:
     remote_files = _probe_remote_files(rexec_bin, remote_run_dir, filenames)
     if not remote_files:
-        print("No matching files found on remote yet.")
-        return
+        if not quiet_if_unchanged:
+            print(f"\n=== BACKUP SYNC ({remote_run_dir} -> {local_run_dir}) ===", flush=True)
+            print("No matching files found on remote yet.", flush=True)
+        return []
 
     local_run_dir.mkdir(parents=True, exist_ok=True)
     state_path = local_run_dir / ".sync_state.json"
     state = _load_sync_state(state_path)
 
+    needs_pull = force or _has_remote_updates(remote_files, local_run_dir, filenames)
+    if not needs_pull and quiet_if_unchanged:
+        return []
+
+    print(f"\n=== BACKUP SYNC ({remote_run_dir} -> {local_run_dir}) ===", flush=True)
+    synced: list[str] = []
     for name in filenames:
         info = remote_files.get(name)
         if info is None:
-            print(f"  [skip] {name} (not yet created on remote)")
+            print(f"  [skip] {name} (not yet created on remote)", flush=True)
             continue
 
         local_file = local_run_dir / name
@@ -143,12 +224,12 @@ def _sync_files(
         )
         size_label = _format_size(info["size"])
         if unchanged:
-            print(f"  [ok]   {name} ({size_label}, unchanged)")
+            print(f"  [ok]   {name} ({size_label}, unchanged)", flush=True)
             continue
 
         remote_path = f"{remote_run_dir.rstrip('/')}/{name}"
         if dry_run:
-            print(f"  [plan] pull {remote_path} -> {local_file} ({size_label})")
+            print(f"  [plan] pull {remote_path} -> {local_file} ({size_label})", flush=True)
             continue
 
         tmp_file = local_run_dir / f".{name}.part"
@@ -162,7 +243,9 @@ def _sync_files(
         tmp_file.replace(local_file)
         state[name] = info
         _save_sync_state(state_path, state)
-        print(f"  [sync] {name} ({size_label})")
+        synced.append(name)
+        print(f"  [sync] {name} ({size_label})", flush=True)
+    return synced
 
 
 def _summarize_metrics(local_run_dir: Path) -> None:
@@ -208,8 +291,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--remote-dir",
-        default="/kaggle/working/nocturne",
-        help="Remote workspace directory (default: /kaggle/working/nocturne).",
+        default=None,
+        help=(
+            f"Remote workspace directory "
+            f"(default: ${REMOTE_DIR_ENV_VAR} or <remote pwd>/nocturne)."
+        ),
     )
     parser.add_argument(
         "--local-dir",
@@ -254,7 +340,94 @@ def build_parser() -> argparse.ArgumentParser:
         default=600,
         help="Per-file rexec pull timeout in seconds (default: 600).",
     )
+    parser.add_argument(
+        "--watch",
+        action="store_true",
+        help=(
+            "Continuously poll remote and back up whenever checkpoints/logs update "
+            "(exits automatically after a final sync if --task-id finishes)."
+        ),
+    )
+    parser.add_argument(
+        "--poll-interval",
+        type=int,
+        default=120,
+        help="Polling interval in seconds for --watch mode (default: 120).",
+    )
+    parser.add_argument(
+        "--on-ckpt-change",
+        action="store_true",
+        help=(
+            "With --watch, trigger backup pulls only when latest.pt or best_inference.pt "
+            "updates on remote (matches --save-interval, e.g. every 500 steps)."
+        ),
+    )
     return parser
+
+
+def _watch_loop(
+    args: argparse.Namespace,
+    rexec_bin: str,
+    remote_run_dir: str,
+    local_run_dir: Path,
+    filenames: list[str],
+) -> int:
+    poll_sec = max(10, int(args.poll_interval))
+    trigger_files = (
+        [f for f in ("latest.pt", "best_inference.pt") if f in filenames]
+        if args.on_ckpt_change
+        else filenames
+    )
+    print(
+        f"[{_timestamp()}] Watching {remote_run_dir} -> {local_run_dir} "
+        f"(poll={poll_sec}s, files={','.join(filenames)}, "
+        f"trigger={','.join(trigger_files)}, task={args.task_id or 'none'})",
+        flush=True,
+    )
+
+    try:
+        while True:
+            task_finished = False
+            task_status_line = ""
+            try:
+                if args.task_id:
+                    task_finished, task_status_line = _query_task_state(rexec_bin, args.task_id)
+
+                remote_files = _probe_remote_files(rexec_bin, remote_run_dir, filenames)
+                should_sync = task_finished or _has_remote_updates(
+                    remote_files, local_run_dir, trigger_files
+                )
+                if should_sync:
+                    synced = _sync_files(
+                        rexec_bin,
+                        remote_run_dir,
+                        local_run_dir,
+                        filenames,
+                        force=False,
+                        dry_run=args.dry_run,
+                        pull_timeout=args.pull_timeout,
+                        quiet_if_unchanged=True,
+                    )
+                    if synced:
+                        print(
+                            f"[{_timestamp()}] Backed up: {', '.join(synced)}",
+                            flush=True,
+                        )
+                        _summarize_metrics(local_run_dir)
+                if task_finished:
+                    print(
+                        f"[{_timestamp()}] Remote task {args.task_id} finished "
+                        f"({task_status_line}); exiting watch.",
+                        flush=True,
+                    )
+                    return 0
+            except RuntimeError as exc:
+                print(f"[{_timestamp()}] [warn] {exc}; retrying in {poll_sec}s", flush=True)
+
+            time.sleep(poll_sec)
+    except KeyboardInterrupt:
+        print(f"\n[{_timestamp()}] Watch stopped by user.", flush=True)
+        return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -262,17 +435,21 @@ def main(argv: list[str] | None = None) -> int:
     rexec_bin = _require_rexec()
 
     run_rel = args.run_dir.strip("/")
-    remote_run_dir = f"{args.remote_dir.rstrip('/')}/{run_rel}"
+    remote_dir = _resolve_remote_dir(args.remote_dir, rexec_bin)
+    remote_run_dir = f"{remote_dir}/{run_rel}"
     local_run_dir = args.local_dir if args.local_dir is not None else Path(run_rel)
+
+    filenames = list(DEFAULT_COMPACT_FILES)
+    if args.include_latest:
+        filenames.append(DEFAULT_LATEST_FILE)
+
+    if args.watch:
+        return _watch_loop(args, rexec_bin, remote_run_dir, local_run_dir, filenames)
 
     if args.task_id:
         _inspect_task(rexec_bin, args.task_id, args.tail)
     if not args.no_gpu:
         _inspect_gpu(rexec_bin)
-
-    filenames = list(DEFAULT_COMPACT_FILES)
-    if args.include_latest:
-        filenames.append(DEFAULT_LATEST_FILE)
 
     _sync_files(
         rexec_bin,

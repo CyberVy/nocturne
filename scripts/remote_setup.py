@@ -111,6 +111,14 @@ def collect_local_report() -> dict[str, Any]:
         if code == 0 and text:
             fluidsynth_version = text.splitlines()[0].strip()
 
+    ffmpeg_path = shutil.which("ffmpeg")
+    ffmpeg_version = None
+    if ffmpeg_path is not None:
+        code, out, err = _run_cmd([ffmpeg_path, "-version"])
+        text = out or err
+        if code == 0 and text:
+            ffmpeg_version = text.splitlines()[0].strip()
+
     disk = shutil.disk_usage(os.getcwd())
     return {
         "hostname": platform.node(),
@@ -134,7 +142,38 @@ def collect_local_report() -> dict[str, Any]:
             "version": fluidsynth_version,
             "soundfonts": _find_soundfonts(),
         },
+        "ffmpeg": {
+            "installed": ffmpeg_path is not None,
+            "path": ffmpeg_path,
+            "version": ffmpeg_version,
+        },
     }
+
+
+DEFAULT_REMOTE_SUBDIR = "nocturne"
+REMOTE_DIR_ENV_VAR = "NOCTURNE_REMOTE_DIR"
+
+
+def _resolve_remote_dir(explicit: str | None) -> str:
+    """Resolve remote workspace dir via --remote-dir > NOCTURNE_REMOTE_DIR > <remote pwd>/nocturne."""
+    if explicit:
+        return explicit.rstrip("/")
+    env_dir = os.environ.get(REMOTE_DIR_ENV_VAR, "").strip()
+    if env_dir:
+        return env_dir.rstrip("/")
+    rexec_bin = shutil.which("rexec")
+    if rexec_bin is None:
+        raise RuntimeError("rexec CLI not found in PATH")
+    code, out, err = _run_cmd([rexec_bin, "exec", "pwd"], timeout=30)
+    if code != 0:
+        raise RuntimeError(f"Failed resolving remote working directory ({code}): {err or out}")
+    lines = [line.strip() for line in out.splitlines() if line.strip()]
+    if not lines:
+        raise RuntimeError("Empty output from `rexec exec pwd`")
+    remote_pwd = lines[-1].rstrip("/")
+    if Path(remote_pwd).name == DEFAULT_REMOTE_SUBDIR:
+        return remote_pwd
+    return f"{remote_pwd}/{DEFAULT_REMOTE_SUBDIR}"
 
 
 def probe_remote(remote_dir: str, timeout: int = 120) -> dict[str, Any]:
@@ -188,8 +227,9 @@ def install_remote_deps(
     ]
     if install_fluidsynth:
         commands.append(
-            "apt-get update -qq && DEBIAN_FRONTEND=noninteractive "
-            "apt-get install -y -qq fluidsynth fluid-soundfont-gm"
+            "(command -v fluidsynth >/dev/null 2>&1 && command -v ffmpeg >/dev/null 2>&1) || "
+            "(apt-get update -qq && DEBIAN_FRONTEND=noninteractive "
+            "apt-get install -y -qq fluidsynth fluid-soundfont-gm ffmpeg)"
         )
     if install_soundfont:
         commands.append(
@@ -242,6 +282,12 @@ def format_report(title: str, report: dict[str, Any]) -> str:
     else:
         lines.append("FluidSynth: MISSING")
 
+    ff = report.get("ffmpeg", {})
+    if ff.get("installed"):
+        lines.append(f"FFmpeg:     {ff.get('version') or ff.get('path')}")
+    else:
+        lines.append("FFmpeg:     MISSING")
+
     return "\n".join(lines)
 
 
@@ -259,8 +305,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--remote-dir",
-        default="/content/nocturne",
-        help="Remote workspace directory on the GPU host (default: /content/nocturne).",
+        default=None,
+        help=(
+            f"Remote workspace directory on the GPU host "
+            f"(default: ${REMOTE_DIR_ENV_VAR} or <remote pwd>/nocturne)."
+        ),
     )
     parser.add_argument(
         "--install-remote",
@@ -270,7 +319,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--install-fluidsynth",
         action="store_true",
-        help="With --install-remote, also install fluidsynth and fluid-soundfont-gm via apt.",
+        help=(
+            "With --install-remote, also ensure fluidsynth, fluid-soundfont-gm, and ffmpeg "
+            "are installed via apt."
+        ),
     )
     parser.add_argument(
         "--install-soundfont",
@@ -289,10 +341,11 @@ def main(argv: list[str] | None = None) -> int:
 
     run_local = args.local or (not args.remote and not args.install_remote)
     run_remote = args.remote or args.install_remote
+    resolved_remote_dir = _resolve_remote_dir(args.remote_dir) if run_remote else ""
 
     if args.install_remote:
         install_remote_deps(
-            remote_dir=args.remote_dir,
+            remote_dir=resolved_remote_dir,
             install_fluidsynth=args.install_fluidsynth,
             install_soundfont=args.install_soundfont,
             timeout=900 if args.install_soundfont else 300,
@@ -306,7 +359,7 @@ def main(argv: list[str] | None = None) -> int:
     if run_local:
         results["local"] = collect_local_report()
     if run_remote:
-        results["remote"] = probe_remote(remote_dir=args.remote_dir)
+        results["remote"] = probe_remote(remote_dir=resolved_remote_dir)
 
     if args.json:
         if len(results) == 1:

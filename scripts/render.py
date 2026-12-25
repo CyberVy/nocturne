@@ -1,8 +1,10 @@
-"""CLI entry point for rendering MIDI files to WAV audio previews via FluidSynth."""
+"""CLI entry point for rendering MIDI files to WAV/MP3 audio previews via FluidSynth."""
 
 from __future__ import annotations
 
 import argparse
+import shutil
+import subprocess
 from pathlib import Path
 
 from nocturne.render import (
@@ -13,6 +15,47 @@ from nocturne.render import (
     render_directory,
     render_midi_to_wav,
 )
+
+
+def encode_wav_to_mp3(
+    wav_path: Path,
+    mp3_path: Path | None = None,
+    *,
+    bitrate: str = "256k",
+    ffmpeg_bin: str = "ffmpeg",
+    keep_wav: bool = False,
+) -> Path:
+    """Transcode a WAV file to MP3 via ffmpeg and optionally remove the intermediate WAV."""
+    resolved_ffmpeg = shutil.which(ffmpeg_bin)
+    if resolved_ffmpeg is None:
+        raise FileNotFoundError(
+            f"FFmpeg executable '{ffmpeg_bin}' not found in PATH for MP3 encoding."
+        )
+    dest_mp3 = mp3_path if mp3_path is not None else wav_path.with_suffix(".mp3")
+    dest_mp3.parent.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.run(
+        [
+            resolved_ffmpeg,
+            "-y",
+            "-loglevel",
+            "error",
+            "-i",
+            str(wav_path),
+            "-codec:a",
+            "libmp3lame",
+            "-b:a",
+            bitrate,
+            str(dest_mp3),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"ffmpeg failed for {wav_path}: {proc.stderr.strip()}")
+    if not keep_wav:
+        wav_path.unlink(missing_ok=True)
+    return dest_mp3
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -71,6 +114,26 @@ def build_parser() -> argparse.ArgumentParser:
         default="fluidsynth",
         help="FluidSynth executable name or path (default: fluidsynth).",
     )
+    parser.add_argument(
+        "--mp3",
+        action="store_true",
+        help="Transcode rendered WAV file(s) to MP3 via ffmpeg.",
+    )
+    parser.add_argument(
+        "--mp3-bitrate",
+        default="256k",
+        help="MP3 bitrate when --mp3 is set (default: 256k).",
+    )
+    parser.add_argument(
+        "--keep-wav",
+        action="store_true",
+        help="Keep intermediate .wav file(s) when --mp3 is set.",
+    )
+    parser.add_argument(
+        "--ffmpeg-bin",
+        default="ffmpeg",
+        help="FFmpeg executable name or path for --mp3 encoding (default: ffmpeg).",
+    )
     return parser
 
 
@@ -108,12 +171,41 @@ def main(argv: list[str] | None = None) -> int:
 
     print(f"Using SoundFont: {soundfont}")
     if args.input_path.is_dir():
-        outputs = render_directory(args.input_path, args.output, config=config)
-        for path in outputs:
-            print(f"Rendered: {path}")
+        wav_paths = render_directory(args.input_path, args.output, config=config)
+        for wav_path in wav_paths:
+            if args.mp3:
+                mp3_path = encode_wav_to_mp3(
+                    wav_path,
+                    bitrate=args.mp3_bitrate,
+                    ffmpeg_bin=args.ffmpeg_bin,
+                    keep_wav=args.keep_wav,
+                )
+                print(f"Rendered: {mp3_path}")
+            else:
+                print(f"Rendered: {wav_path}")
     else:
-        wav_path = render_midi_to_wav(args.input_path, args.output, config=config)
-        print(f"Rendered: {wav_path}")
+        wav_dest = (
+            args.output.with_suffix(".wav")
+            if (args.mp3 and args.output is not None and args.output.suffix.lower() == ".mp3")
+            else args.output
+        )
+        wav_path = render_midi_to_wav(args.input_path, wav_dest, config=config)
+        if args.mp3:
+            mp3_dest = (
+                args.output
+                if (args.output is not None and args.output.suffix.lower() == ".mp3")
+                else wav_path.with_suffix(".mp3")
+            )
+            mp3_path = encode_wav_to_mp3(
+                wav_path,
+                mp3_dest,
+                bitrate=args.mp3_bitrate,
+                ffmpeg_bin=args.ffmpeg_bin,
+                keep_wav=args.keep_wav,
+            )
+            print(f"Rendered: {mp3_path}")
+        else:
+            print(f"Rendered: {wav_path}")
     return 0
 
 

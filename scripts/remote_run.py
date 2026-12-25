@@ -12,7 +12,8 @@ import tarfile
 import tempfile
 from pathlib import Path
 
-DEFAULT_REMOTE_DIR = "/kaggle/working/nocturne"
+DEFAULT_REMOTE_SUBDIR = "nocturne"
+REMOTE_DIR_ENV_VAR = "NOCTURNE_REMOTE_DIR"
 DEFAULT_TOKEN_DIR = "data/tokens_v3_multi"
 DEFAULT_RUN_DIR = "checkpoints/v3_large_s1_ctx2048"
 CODE_DIRS = ("nocturne", "scripts")
@@ -36,6 +37,36 @@ def _require_rexec() -> str:
     if rexec_bin is None:
         raise RuntimeError("rexec CLI not found in PATH")
     return rexec_bin
+
+
+def resolve_remote_dir(
+    explicit: str | None,
+    rexec_bin: str,
+    *,
+    allow_offline_fallback: bool = False,
+) -> str:
+    """Resolve remote workspace directory without hardcoding Kaggle/Colab paths.
+
+    Priority: --remote-dir > NOCTURNE_REMOTE_DIR > (<remote pwd>/nocturne).
+    """
+    if explicit:
+        return explicit.rstrip("/")
+    env_dir = os.environ.get(REMOTE_DIR_ENV_VAR, "").strip()
+    if env_dir:
+        return env_dir.rstrip("/")
+    try:
+        proc = _run([rexec_bin, "exec", "pwd"], capture=True)
+    except RuntimeError:
+        if allow_offline_fallback:
+            return f"./{DEFAULT_REMOTE_SUBDIR}"
+        raise
+    lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    if not lines:
+        raise RuntimeError("Could not determine remote working directory via `rexec exec pwd`")
+    remote_pwd = lines[-1].rstrip("/")
+    if Path(remote_pwd).name == DEFAULT_REMOTE_SUBDIR:
+        return remote_pwd
+    return f"{remote_pwd}/{DEFAULT_REMOTE_SUBDIR}"
 
 
 def _run(cmd: list[str], *, capture: bool = False) -> subprocess.CompletedProcess[str]:
@@ -81,7 +112,7 @@ def _pack_code_archive(repo_root: Path, dest_tar: Path) -> int:
 def cmd_sync(args: argparse.Namespace) -> int:
     rexec_bin = _require_rexec()
     repo_root = Path.cwd()
-    remote_dir = args.remote_dir.rstrip("/")
+    remote_dir = resolve_remote_dir(args.remote_dir, rexec_bin)
 
     with tempfile.TemporaryDirectory() as tmp_dir:
         archive = Path(tmp_dir) / "nocturne_code.tar.gz"
@@ -110,7 +141,8 @@ def cmd_sync(args: argparse.Namespace) -> int:
 def cmd_pull_tokens(args: argparse.Namespace) -> int:
     rexec_bin = _require_rexec()
     token_rel = args.token_dir.strip("/")
-    remote_token_dir = f"{args.remote_dir.rstrip('/')}/{token_rel}"
+    remote_dir = resolve_remote_dir(args.remote_dir, rexec_bin)
+    remote_token_dir = f"{remote_dir}/{token_rel}"
     local_token_dir = Path(args.local_dir) if args.local_dir else Path(token_rel)
     local_token_dir.mkdir(parents=True, exist_ok=True)
 
@@ -142,7 +174,8 @@ def cmd_push_tokens(args: argparse.Namespace) -> int:
     rexec_bin = _require_rexec()
     token_rel = args.token_dir.strip("/")
     local_token_dir = Path(args.local_dir) if args.local_dir else Path(token_rel)
-    remote_token_dir = f"{args.remote_dir.rstrip('/')}/{token_rel}"
+    remote_dir = resolve_remote_dir(args.remote_dir, rexec_bin)
+    remote_token_dir = f"{remote_dir}/{token_rel}"
 
     if not (local_token_dir / "metadata.json").is_file():
         raise RuntimeError(f"Local token shards not found at {local_token_dir}")
@@ -167,7 +200,8 @@ def cmd_push_ckpt(args: argparse.Namespace) -> int:
     local_file = Path(args.local_file) if args.local_file else Path(run_rel) / "latest.pt"
     if not local_file.is_file():
         raise RuntimeError(f"Checkpoint file not found: {local_file}")
-    remote_run_dir = f"{args.remote_dir.rstrip('/')}/{run_rel}"
+    remote_dir = resolve_remote_dir(args.remote_dir, rexec_bin)
+    remote_run_dir = f"{remote_dir}/{run_rel}"
     remote_file = f"{remote_run_dir}/{args.remote_name or local_file.name}"
 
     _run([rexec_bin, "exec", f"mkdir -p {shlex.quote(remote_run_dir)}"])
@@ -177,12 +211,142 @@ def cmd_push_ckpt(args: argparse.Namespace) -> int:
         flush=True,
     )
     _run([rexec_bin, "push", str(local_file), remote_file])
+
+    if args.include_logs:
+        local_run_dir = Path(run_rel)
+        for log_name in ("metrics.jsonl", "train.log"):
+            log_file = local_run_dir / log_name
+            if log_file.is_file():
+                _run([rexec_bin, "push", str(log_file), f"{remote_run_dir}/{log_name}"])
+                print(f"  [ok]   {log_name}", flush=True)
+
     print("Checkpoint push complete.", flush=True)
     return 0
 
 
-def _build_remote_pipeline_script(args: argparse.Namespace) -> str:
-    remote_dir = args.remote_dir.rstrip("/")
+def _ensure_remote_audio(rexec_bin: str, remote_dir: str) -> None:
+    """Idempotently ensure FluidSynth, ffmpeg, and Salamander Grand SF2 exist on remote."""
+    quoted_dir = shlex.quote(remote_dir.rstrip("/"))
+    setup_cmd = " && ".join(
+        [
+            (
+                "(command -v fluidsynth >/dev/null 2>&1 && command -v ffmpeg >/dev/null 2>&1) || "
+                "(apt-get update -qq && DEBIAN_FRONTEND=noninteractive "
+                "apt-get install -y -qq fluidsynth fluid-soundfont-gm ffmpeg)"
+            ),
+            f"cd {quoted_dir} && PYTHONPATH=. python3 scripts/render.py --download-soundfont",
+        ]
+    )
+    print(f"Ensuring remote FluidSynth + ffmpeg + Salamander SF2 in {remote_dir}...", flush=True)
+    _run([rexec_bin, "exec", "--timeout", "900000", setup_cmd])
+
+
+def cmd_setup_audio(args: argparse.Namespace) -> int:
+    rexec_bin = _require_rexec()
+    remote_dir = resolve_remote_dir(args.remote_dir, rexec_bin)
+    if not args.no_sync:
+        cmd_sync(argparse.Namespace(remote_dir=remote_dir, skip_deps=True))
+    _ensure_remote_audio(rexec_bin, remote_dir)
+    print("Remote audio environment ready.", flush=True)
+    return 0
+
+
+def cmd_eval(args: argparse.Namespace) -> int:
+    rexec_bin = _require_rexec()
+    remote_dir = resolve_remote_dir(
+        args.remote_dir, rexec_bin, allow_offline_fallback=args.dry_run
+    )
+    ckpt_rel = args.checkpoint.strip("/")
+    out_rel = args.output_dir.strip("/")
+    remote_out_dir = f"{remote_dir}/{out_rel}"
+
+    eval_cmd = [
+        "python3",
+        "scripts/eval_suite.py",
+        "--checkpoint",
+        ckpt_rel,
+        "--output-dir",
+        out_rel,
+    ]
+    if args.max_new_tokens is not None:
+        eval_cmd.extend(["--max-new-tokens", str(args.max_new_tokens)])
+    if args.spec_json:
+        eval_cmd.extend(["--spec-json", args.spec_json])
+    if args.gpus:
+        eval_cmd.extend(["--gpus", args.gpus])
+    if args.min_new_tokens is not None:
+        eval_cmd.extend(["--min-new-tokens", str(args.min_new_tokens)])
+    if args.dry_multiplier is not None:
+        eval_cmd.extend(["--dry-multiplier", str(args.dry_multiplier)])
+    if args.skip_existing:
+        eval_cmd.append("--skip-existing")
+    if args.render_mp3:
+        eval_cmd.extend(["--render-mp3", "--mp3-bitrate", args.mp3_bitrate])
+        if args.keep_wav:
+            eval_cmd.append("--keep-wav")
+    if args.extra_eval_args:
+        eval_cmd.extend(shlex.split(args.extra_eval_args))
+
+    # When --max-new-tokens is omitted, infer max_seq_len - 8 directly from the checkpoint.
+    auto_max_tokens_block = (
+        ""
+        if args.max_new_tokens is not None
+        else (
+            'MAX_TOK=$(python3 -c "import sys, torch; '
+            "c=torch.load(sys.argv[1], map_location='cpu', weights_only=False); "
+            "print(max(64, int(c.get('model_config', {}).get('max_seq_len', 2048)) - 8))\" "
+            f"{shlex.quote(ckpt_rel)})\n"
+        )
+    )
+    eval_shell = " ".join(shlex.quote(tok) for tok in eval_cmd)
+    if args.max_new_tokens is None:
+        eval_shell += ' --max-new-tokens "$MAX_TOK"'
+
+    script_body = "\n".join(
+        [
+            "set -euo pipefail",
+            f"cd {shlex.quote(remote_dir)}",
+            "export PYTHONPATH=.",
+            "export PYTHONUNBUFFERED=1",
+            auto_max_tokens_block.rstrip("\n"),
+            eval_shell,
+        ]
+    ).replace("\n\n", "\n") + "\n"
+
+    if args.dry_run:
+        print("=== DRY RUN REMOTE EVAL SCRIPT ===")
+        print(script_body, end="")
+        return 0
+
+    if not args.no_sync:
+        cmd_sync(argparse.Namespace(remote_dir=remote_dir, skip_deps=False))
+
+    if args.push_checkpoint:
+        local_ckpt = Path(ckpt_rel)
+        if not local_ckpt.is_file():
+            raise RuntimeError(f"Local checkpoint not found: {local_ckpt}")
+        remote_ckpt = f"{remote_dir}/{ckpt_rel}"
+        _run([rexec_bin, "exec", f"mkdir -p {shlex.quote(str(Path(remote_ckpt).parent))}"])
+        print(f"Pushing checkpoint: {local_ckpt} -> {remote_ckpt}", flush=True)
+        _run([rexec_bin, "push", str(local_ckpt), remote_ckpt])
+
+    if args.render_mp3:
+        _ensure_remote_audio(rexec_bin, remote_dir)
+
+    print(f"Running remote eval suite -> {remote_out_dir}", flush=True)
+    _run([rexec_bin, "exec", "--timeout", str(args.timeout_ms), script_body])
+
+    if not args.no_pull:
+        local_out_dir = Path(args.local_dir) if args.local_dir else Path(out_rel)
+        local_out_dir.parent.mkdir(parents=True, exist_ok=True)
+        print(f"Pulling eval outputs: {remote_out_dir} -> {local_out_dir}", flush=True)
+        _run([rexec_bin, "pull", "-r", "-f", remote_out_dir, str(local_out_dir)])
+        print(f"Eval outputs ready at {local_out_dir}", flush=True)
+    return 0
+
+
+def _build_remote_pipeline_script(args: argparse.Namespace, remote_dir: str) -> str:
+    remote_dir = remote_dir.rstrip("/")
     token_rel = args.token_dir.strip("/")
     run_rel = args.run_dir.strip("/")
     raw_dir = args.raw_dir.rstrip("/")
@@ -298,26 +462,38 @@ def _build_remote_pipeline_script(args: argparse.Namespace) -> str:
         if args.extra_train_args:
             train_args.extend(shlex.split(args.extra_train_args))
 
-        if args.gpus > 1:
-            launcher = [
-                "torchrun",
-                "--standalone",
-                f"--nproc_per_node={args.gpus}",
-            ]
-        else:
-            launcher = ["python3"]
-
-        full_train_cmd = " ".join(shlex.quote(tok) for tok in [*launcher, *train_args])
+        train_args_shell = " ".join(shlex.quote(tok) for tok in train_args)
         log_path = shlex.quote(f"{run_rel}/train.log")
         cmd_record = shlex.quote(f"{run_rel}/launch_cmd.txt")
-        lines.extend(
-            [
-                f"mkdir -p {shlex.quote(run_rel)}",
-                f"printf '%s\\n' {shlex.quote(full_train_cmd)} > {cmd_record}",
-                f'echo "[train] Launching: {full_train_cmd}"',
-                f"{full_train_cmd} 2>&1 | tee -a {log_path}",
-            ]
-        )
+        lines.append(f"mkdir -p {shlex.quote(run_rel)}")
+        if args.gpus is None:
+            lines.extend(
+                [
+                    'GPU_COUNT=$(python3 -c "import torch; print(torch.cuda.device_count() if torch.cuda.is_available() else 0)")',
+                    'if [ "$GPU_COUNT" -gt 1 ]; then',
+                    f'  TRAIN_CMD="torchrun --standalone --nproc_per_node=$GPU_COUNT {train_args_shell}"',
+                    "else",
+                    f'  TRAIN_CMD="python3 {train_args_shell}"',
+                    "fi",
+                    f'printf \'%s\\n\' "$TRAIN_CMD" > {cmd_record}',
+                    'echo "[train] Launching (gpus=$GPU_COUNT): $TRAIN_CMD"',
+                    f'eval "$TRAIN_CMD" 2>&1 | tee -a {log_path}',
+                ]
+            )
+        else:
+            launcher = (
+                ["torchrun", "--standalone", f"--nproc_per_node={args.gpus}"]
+                if args.gpus > 1
+                else ["python3"]
+            )
+            full_train_cmd = " ".join(shlex.quote(tok) for tok in [*launcher, *train_args])
+            lines.extend(
+                [
+                    f"printf '%s\\n' {shlex.quote(full_train_cmd)} > {cmd_record}",
+                    f'echo "[train] Launching: {full_train_cmd}"',
+                    f"{full_train_cmd} 2>&1 | tee -a {log_path}",
+                ]
+            )
 
     return "\n".join(lines) + "\n"
 
@@ -327,16 +503,18 @@ def cmd_launch(args: argparse.Namespace) -> int:
         raise RuntimeError("Specify at least one of --prepare or --train")
 
     rexec_bin = _require_rexec()
-    script_body = _build_remote_pipeline_script(args)
+    remote_dir = resolve_remote_dir(
+        args.remote_dir, rexec_bin, allow_offline_fallback=args.dry_run
+    )
+    script_body = _build_remote_pipeline_script(args, remote_dir)
     if args.dry_run:
         print("=== DRY RUN REMOTE SCRIPT ===")
         print(script_body, end="")
         return 0
 
     if not args.no_sync:
-        cmd_sync(argparse.Namespace(remote_dir=args.remote_dir, skip_deps=False))
+        cmd_sync(argparse.Namespace(remote_dir=remote_dir, skip_deps=False))
 
-    remote_dir = args.remote_dir.rstrip("/")
     remote_script = f"{remote_dir}/run_pipeline.sh"
     with tempfile.TemporaryDirectory() as tmp_dir:
         local_script = Path(tmp_dir) / "run_pipeline.sh"
@@ -352,7 +530,8 @@ def cmd_launch(args: argparse.Namespace) -> int:
     print("\n--- Quick Commands ---")
     print("  Live logs : rexec task logs -f <task_id>")
     print(
-        f"  Backup    : python3 scripts/remote_sync.py --run-dir {args.run_dir} --include-latest"
+        f"  Backup    : python3 scripts/remote_sync.py --run-dir {args.run_dir} "
+        "--include-latest --watch --on-ckpt-change --task-id <task_id>"
     )
     if args.prepare:
         print(f"  Save data : python3 scripts/remote_run.py pull-tokens --token-dir {args.token_dir}")
@@ -365,35 +544,91 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
+    remote_dir_help = (
+        f"Remote workspace directory (default: ${REMOTE_DIR_ENV_VAR} or <remote pwd>/nocturne)."
+    )
+
     p_sync = sub.add_parser("sync", help="Push nocturne/ and scripts/ to remote and ensure mido.")
-    p_sync.add_argument("--remote-dir", default=DEFAULT_REMOTE_DIR)
+    p_sync.add_argument("--remote-dir", default=None, help=remote_dir_help)
     p_sync.add_argument("--skip-deps", action="store_true")
     p_sync.set_defaults(func=cmd_sync)
 
     p_pull = sub.add_parser("pull-tokens", help="Back up remote v3 token shards to local disk.")
     p_pull.add_argument("--token-dir", default=DEFAULT_TOKEN_DIR)
     p_pull.add_argument("--local-dir", default=None)
-    p_pull.add_argument("--remote-dir", default=DEFAULT_REMOTE_DIR)
+    p_pull.add_argument("--remote-dir", default=None, help=remote_dir_help)
     p_pull.set_defaults(func=cmd_pull_tokens)
 
     p_push_tok = sub.add_parser("push-tokens", help="Upload local v3 token shards to remote.")
     p_push_tok.add_argument("--token-dir", default=DEFAULT_TOKEN_DIR)
     p_push_tok.add_argument("--local-dir", default=None)
-    p_push_tok.add_argument("--remote-dir", default=DEFAULT_REMOTE_DIR)
+    p_push_tok.add_argument("--remote-dir", default=None, help=remote_dir_help)
     p_push_tok.set_defaults(func=cmd_push_tokens)
 
     p_push_ckpt = sub.add_parser("push-ckpt", help="Upload a local checkpoint to remote run dir.")
     p_push_ckpt.add_argument("--run-dir", default=DEFAULT_RUN_DIR)
     p_push_ckpt.add_argument("--local-file", default=None)
     p_push_ckpt.add_argument("--remote-name", default=None)
-    p_push_ckpt.add_argument("--remote-dir", default=DEFAULT_REMOTE_DIR)
+    p_push_ckpt.add_argument("--remote-dir", default=None, help=remote_dir_help)
+    p_push_ckpt.add_argument(
+        "--include-logs",
+        action="store_true",
+        help="Also upload metrics.jsonl and train.log from --run-dir when present.",
+    )
     p_push_ckpt.set_defaults(func=cmd_push_ckpt)
+
+    p_audio = sub.add_parser(
+        "setup-audio",
+        help="Idempotently install FluidSynth, ffmpeg, and Salamander Grand SF2 on remote.",
+    )
+    p_audio.add_argument("--remote-dir", default=None, help=remote_dir_help)
+    p_audio.add_argument("--no-sync", action="store_true")
+    p_audio.set_defaults(func=cmd_setup_audio)
+
+    p_eval = sub.add_parser(
+        "eval",
+        help="Run remote multi-GPU eval_suite + Salamander MP3 rendering and pull results locally.",
+    )
+    p_eval.add_argument("--remote-dir", default=None, help=remote_dir_help)
+    p_eval.add_argument(
+        "--checkpoint",
+        default=f"{DEFAULT_RUN_DIR}/best_inference.pt",
+        help="Checkpoint path relative to workspace root.",
+    )
+    p_eval.add_argument(
+        "--output-dir",
+        required=True,
+        help="Eval output directory relative to workspace root (e.g., outputs/eval_s1_step5000).",
+    )
+    p_eval.add_argument("--local-dir", default=None, help="Override local pull destination.")
+    p_eval.add_argument(
+        "--max-new-tokens",
+        type=int,
+        default=None,
+        help="Max new tokens per sample (default: infer checkpoint max_seq_len - 8).",
+    )
+    p_eval.add_argument("--spec-json", default=None)
+    p_eval.add_argument("--gpus", default=None)
+    p_eval.add_argument("--min-new-tokens", type=int, default=None)
+    p_eval.add_argument("--dry-multiplier", type=float, default=None)
+    p_eval.add_argument("--skip-existing", action="store_true")
+    p_eval.add_argument("--no-render-mp3", dest="render_mp3", action="store_false")
+    p_eval.set_defaults(render_mp3=True)
+    p_eval.add_argument("--mp3-bitrate", default="256k")
+    p_eval.add_argument("--keep-wav", action="store_true")
+    p_eval.add_argument("--push-checkpoint", action="store_true")
+    p_eval.add_argument("--no-sync", action="store_true")
+    p_eval.add_argument("--no-pull", action="store_true")
+    p_eval.add_argument("--timeout-ms", type=int, default=1800000)
+    p_eval.add_argument("--extra-eval-args", default="")
+    p_eval.add_argument("--dry-run", action="store_true")
+    p_eval.set_defaults(func=cmd_eval)
 
     p_launch = sub.add_parser(
         "launch",
         help="Launch detached remote corpus preparation and/or multi-GPU training.",
     )
-    p_launch.add_argument("--remote-dir", default=DEFAULT_REMOTE_DIR)
+    p_launch.add_argument("--remote-dir", default=None, help=remote_dir_help)
     p_launch.add_argument("--token-dir", default=DEFAULT_TOKEN_DIR)
     p_launch.add_argument("--run-dir", default=DEFAULT_RUN_DIR)
     p_launch.add_argument("--raw-dir", default="/tmp/nocturne_raw")
@@ -403,7 +638,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_launch.add_argument("--prep-workers", type=int, default=4)
     p_launch.add_argument("--extra-prep-args", default="")
     p_launch.add_argument("--train", action="store_true", help="Run PianoTransformer training.")
-    p_launch.add_argument("--gpus", type=int, default=2)
+    p_launch.add_argument(
+        "--gpus",
+        type=int,
+        default=None,
+        help="Number of GPUs to use (default: auto-detect all visible CUDA GPUs on remote).",
+    )
     p_launch.add_argument("--preset", default="large")
     p_launch.add_argument("--context-length", type=int, default=2048)
     p_launch.add_argument("--rope-theta", type=float, default=None)
