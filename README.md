@@ -3,7 +3,7 @@
 Autoregressive solo-piano MIDI generation model implemented in pure PyTorch.
 
 - **Pretrained Weights**: [huggingface.co/eramth/nocturne](https://huggingface.co/eramth/nocturne)
-- **Tokenized Corpus**: [huggingface.co/eramth/nocturne-dataset](https://huggingface.co/eramth/nocturne-dataset)
+- **Tokenized Corpus**: [huggingface.co/datasets/eramth/nocturne-dataset](https://huggingface.co/datasets/eramth/nocturne-dataset)
 
 ## Overview
 
