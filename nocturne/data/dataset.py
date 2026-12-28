@@ -5,17 +5,17 @@ from __future__ import annotations
 import json
 import math
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
-from torch.utils.data import Dataset
+from torch.utils.data import Dataset, Sampler
 
 from nocturne.data.maestro import VALID_SPLITS
-from nocturne.tokenizer import PianoTokenizer, TokenizerConfig
+from nocturne.tokenizer import PAD_TOKEN_ID, PianoTokenizer, TokenizerConfig
 
 SHARD_FORMAT_VERSION = "v3"
 SHARD_METADATA_FILENAME = "metadata.json"
@@ -439,6 +439,7 @@ class PianoSequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         max_uncond_style_share: float = 0.25,
         max_piece_tokens: int | None = None,
         use_length_tokens: bool = True,
+        pad_to_context_length: bool = True,
         augment: bool | None = None,
     ) -> None:
         if split not in VALID_SPLITS:
@@ -488,6 +489,7 @@ class PianoSequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         self.split = split
         self.context_length = context_length
         self.use_length_tokens = bool(use_length_tokens)
+        self.pad_to_context_length = bool(pad_to_context_length)
         self._prefix_len = prefix_len
         self._max_music_len = context_length - (prefix_len - 1)
         self.stride = self._max_music_len if stride is None else stride
@@ -653,6 +655,20 @@ class PianoSequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
     def total_tokens(self) -> int:
         return len(self.shard.tokens)
 
+    @property
+    def chunk_lengths(self) -> np.ndarray:
+        """Return the nominal unpadded (input/target) span of every indexed chunk."""
+        if len(self._chunk_index) == 0:
+            return np.empty(0, dtype=np.int64)
+        seq_indices = self._chunk_index[:, 0]
+        starts = self._chunk_index[:, 1]
+        seq_lens = self.shard.offsets[seq_indices + 1] - self.shard.offsets[seq_indices]
+        if self.random_crop:
+            valid_lens = np.minimum(seq_lens, self._max_music_len)
+        else:
+            valid_lens = np.minimum(seq_lens - starts, self._max_music_len)
+        return np.maximum(valid_lens + (self._prefix_len - 1), 0)
+
     def __len__(self) -> int:
         return len(self._chunk_index)
 
@@ -748,8 +764,6 @@ class PianoSequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
 
         valid_len = int(music_slice.size)
         prefix_len = len(prefix_tokens)
-        input_ids = torch.full((self.context_length,), self.tokenizer.pad_id, dtype=torch.long)
-        target_ids = torch.full((self.context_length,), self.tokenizer.pad_id, dtype=torch.long)
 
         window = np.empty(valid_len + prefix_len, dtype=np.int64)
         for idx_p, tok_p in enumerate(prefix_tokens):
@@ -757,10 +771,306 @@ class PianoSequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         window[prefix_len:] = music_slice
 
         span = valid_len + prefix_len - 1
-        input_ids[:span] = torch.from_numpy(window[:-1])
-        target_ids[:span] = torch.from_numpy(window[1:])
+        if self.pad_to_context_length:
+            input_ids = torch.full((self.context_length,), self.tokenizer.pad_id, dtype=torch.long)
+            target_ids = torch.full((self.context_length,), self.tokenizer.pad_id, dtype=torch.long)
+            input_ids[:span] = torch.from_numpy(window[:-1])
+            target_ids[:span] = torch.from_numpy(window[1:])
+        else:
+            # Clone both views so masking target_ids never mutates overlapping input_ids.
+            input_ids = torch.from_numpy(window[:-1]).clone()
+            target_ids = torch.from_numpy(window[1:]).clone()
         # Never penalize predicting conditioning prefix tokens; compute loss strictly on music.
         if prefix_len > 1:
             target_ids[: prefix_len - 1] = self.tokenizer.pad_id
 
         return input_ids, target_ids
+
+
+@dataclass(frozen=True)
+class LengthBucket:
+    """Single length bucket pairing a padded sequence length with its batch size."""
+
+    length: int
+    batch_size: int
+
+    def __post_init__(self) -> None:
+        if self.length < 1:
+            raise ValueError(f"Bucket length must be >= 1, got {self.length}")
+        if self.batch_size < 1:
+            raise ValueError(f"Bucket batch_size must be >= 1, got {self.batch_size}")
+
+
+def parse_length_buckets(
+    spec: str | Sequence[LengthBucket | tuple[int, int]],
+) -> tuple[LengthBucket, ...]:
+    """Parse and validate length buckets (e.g. ``'2048:4,4096:2,8192:1'``), sorted by length."""
+    parsed: list[LengthBucket] = []
+    if isinstance(spec, str):
+        parts = [part.strip() for part in spec.split(",") if part.strip()]
+        if not parts:
+            raise ValueError("Length bucket spec must contain at least one 'length:batch_size'")
+        for part in parts:
+            fields = part.split(":")
+            if len(fields) != 2:
+                raise ValueError(
+                    f"Invalid length bucket entry '{part}'; expected 'length:batch_size'"
+                )
+            try:
+                length = int(fields[0].strip())
+                batch_size = int(fields[1].strip())
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid integer in length bucket entry '{part}'; expected 'length:batch_size'"
+                ) from exc
+            parsed.append(LengthBucket(length=length, batch_size=batch_size))
+    else:
+        for item in spec:
+            if isinstance(item, LengthBucket):
+                parsed.append(item)
+            elif isinstance(item, tuple) and len(item) == 2:
+                parsed.append(LengthBucket(length=int(item[0]), batch_size=int(item[1])))
+            else:
+                raise ValueError(
+                    f"Invalid length bucket entry {item!r}; expected LengthBucket or (length, bs)"
+                )
+        if not parsed:
+            raise ValueError("Length buckets must not be empty")
+
+    seen_lengths: set[int] = set()
+    for bucket in parsed:
+        if bucket.length in seen_lengths:
+            raise ValueError(f"Duplicate bucket length {bucket.length}")
+        seen_lengths.add(bucket.length)
+
+    return tuple(sorted(parsed, key=lambda bucket: bucket.length))
+
+
+class LengthBucketBatchSampler(Sampler[list[int]]):
+    """Multi-length bucket batch sampler with intra-bucket and inter-bucket shuffling.
+
+    Assigns every dataset chunk index to the smallest bucket that accommodates its nominal
+    unpadded length, groups indices within each bucket using that bucket's ``batch_size``,
+    and shuffles both intra-bucket item order and inter-bucket batch order every epoch.
+    """
+
+    def __init__(
+        self,
+        lengths: Sequence[int] | np.ndarray,
+        buckets: Sequence[LengthBucket | tuple[int, int]] | str,
+        *,
+        shuffle: bool = True,
+        drop_last: bool = False,
+        seed: int = 0,
+        num_replicas: int = 1,
+        rank: int = 0,
+    ) -> None:
+        if num_replicas < 1:
+            raise ValueError(f"num_replicas must be >= 1, got {num_replicas}")
+        if not (0 <= rank < num_replicas):
+            raise ValueError(f"rank must be in [0, {num_replicas}), got {rank}")
+
+        self.buckets = parse_length_buckets(buckets)
+        self.shuffle = bool(shuffle)
+        self.drop_last = bool(drop_last)
+        self.seed = int(seed)
+        self.num_replicas = int(num_replicas)
+        self.rank = int(rank)
+        self._epoch = 0
+
+        lengths_arr = np.asarray(lengths, dtype=np.int64)
+        if lengths_arr.ndim != 1:
+            raise ValueError(f"lengths must be 1D, got shape {lengths_arr.shape}")
+        if lengths_arr.size > 0:
+            min_len = int(lengths_arr.min())
+            max_len = int(lengths_arr.max())
+            if min_len < 0:
+                raise ValueError(f"lengths must be >= 0, got min={min_len}")
+            max_bucket_len = self.buckets[-1].length
+            if max_len > max_bucket_len:
+                raise ValueError(
+                    f"Max sequence length ({max_len}) exceeds largest bucket length "
+                    f"({max_bucket_len})"
+                )
+
+        bucket_bounds = np.asarray([bucket.length for bucket in self.buckets], dtype=np.int64)
+        assignments = (
+            np.searchsorted(bucket_bounds, lengths_arr, side="left")
+            if lengths_arr.size > 0
+            else np.empty(0, dtype=np.int64)
+        )
+        self._bucket_indices: tuple[np.ndarray, ...] = tuple(
+            np.flatnonzero(assignments == bucket_idx).astype(np.int64, copy=False)
+            for bucket_idx in range(len(self.buckets))
+        )
+
+    def set_epoch(self, epoch: int) -> None:
+        """Set epoch offset for deterministic intra- and inter-bucket shuffling."""
+        self._epoch = int(epoch)
+
+    def bucket_counts(self) -> dict[int, int]:
+        """Return mapping of bucket length -> number of assigned dataset chunks."""
+        return {
+            bucket.length: int(indices.size)
+            for bucket, indices in zip(self.buckets, self._bucket_indices, strict=True)
+        }
+
+    def _total_batches(self) -> int:
+        total = 0
+        for bucket, indices in zip(self.buckets, self._bucket_indices, strict=True):
+            count = int(indices.size)
+            if count == 0:
+                continue
+            if self.drop_last:
+                total += count // bucket.batch_size
+            else:
+                total += math.ceil(count / bucket.batch_size)
+        return total
+
+    def __len__(self) -> int:
+        total = self._total_batches()
+        if self.num_replicas == 1:
+            return total
+        if self.drop_last:
+            return total // self.num_replicas
+        return math.ceil(total / self.num_replicas)
+
+    def __iter__(self) -> Iterator[list[int]]:
+        gen: torch.Generator | None = None
+        if self.shuffle:
+            gen = torch.Generator()
+            gen.manual_seed(self.seed + self._epoch)
+
+        per_bucket_batches: list[list[list[int]]] = []
+        for bucket, indices in zip(self.buckets, self._bucket_indices, strict=True):
+            count = int(indices.size)
+            if count == 0:
+                continue
+            if gen is not None:
+                perm = torch.randperm(count, generator=gen).numpy()
+                ordered = indices[perm]
+            else:
+                ordered = indices
+
+            bs = bucket.batch_size
+            limit = (count // bs) * bs if self.drop_last else count
+            bucket_batches = [ordered[start : start + bs].tolist() for start in range(0, limit, bs)]
+            if bucket_batches:
+                per_bucket_batches.append(bucket_batches)
+
+        if not per_bucket_batches:
+            return
+
+        if self.num_replicas == 1:
+            all_batches = [batch for group in per_bucket_batches for batch in group]
+            if gen is not None and len(all_batches) > 1:
+                batch_perm = torch.randperm(len(all_batches), generator=gen).tolist()
+                all_batches = [all_batches[i] for i in batch_perm]
+            yield from all_batches
+            return
+
+        # Group same-bucket batches across DDP ranks so ranks step through matching bucket lengths.
+        world = self.num_replicas
+        step_groups: list[list[list[int]]] = []
+        leftovers: list[list[int]] = []
+        all_batches: list[list[int]] = []
+        for bucket_batches in per_bucket_batches:
+            all_batches.extend(bucket_batches)
+            full_limit = (len(bucket_batches) // world) * world
+            for start in range(0, full_limit, world):
+                step_groups.append(bucket_batches[start : start + world])
+            leftovers.extend(bucket_batches[full_limit:])
+
+        if leftovers:
+            rem = len(leftovers) % world
+            if rem != 0 and not self.drop_last:
+                pad_needed = world - rem
+                leftovers.extend(all_batches[i % len(all_batches)] for i in range(pad_needed))
+            usable = (len(leftovers) // world) * world
+            for start in range(0, usable, world):
+                step_groups.append(leftovers[start : start + world])
+
+        if gen is not None and len(step_groups) > 1:
+            group_perm = torch.randperm(len(step_groups), generator=gen).tolist()
+            step_groups = [step_groups[i] for i in group_perm]
+
+        for step_group in step_groups:
+            yield step_group[self.rank]
+
+
+def _unpadded_sequence_length(input_ids: torch.Tensor, pad_id: int) -> int:
+    """Return sequence length excluding trailing PAD tokens (O(1) for unpadded tensors)."""
+    length = int(input_ids.size(0))
+    if length == 0 or int(input_ids[-1].item()) != pad_id:
+        return length
+    non_pad = torch.nonzero(input_ids != pad_id, as_tuple=False)
+    return int(non_pad[-1].item()) + 1 if non_pad.numel() > 0 else 0
+
+
+class LengthBucketCollator:
+    """Dynamic per-batch padding collator producing uniform ``[B, L_bucket]`` tensors.
+
+    When ``buckets`` is provided, pads each batch to the smallest configured bucket length
+    that fits the batch's longest sequence without exceeding the maximum bucket length
+    eligible for ``B = len(batch)`` (preventing VRAM spikes if time-stretch expands a
+    near-boundary sequence by a few tokens). When ``buckets`` is ``None``, pads directly to
+    the longest unpadded sequence in the batch.
+    """
+
+    def __init__(
+        self,
+        buckets: Sequence[LengthBucket | tuple[int, int]] | str | None = None,
+        *,
+        pad_id: int = PAD_TOKEN_ID,
+    ) -> None:
+        self.buckets: tuple[LengthBucket, ...] | None = (
+            parse_length_buckets(buckets) if buckets is not None else None
+        )
+        self.pad_id = int(pad_id)
+
+    def __call__(
+        self,
+        batch: Sequence[tuple[torch.Tensor, torch.Tensor]],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if not batch:
+            raise ValueError("Cannot collate an empty batch")
+
+        batch_size = len(batch)
+        item_lengths: list[int] = []
+        for idx, (inp, tgt) in enumerate(batch):
+            if inp.ndim != 1 or tgt.ndim != 1 or inp.size(0) != tgt.size(0):
+                raise ValueError(
+                    f"Batch item {idx} must be matching 1D tensors, "
+                    f"got input={tuple(inp.shape)}, target={tuple(tgt.shape)}"
+                )
+            item_lengths.append(_unpadded_sequence_length(inp, self.pad_id))
+
+        max_item_len = max(item_lengths)
+        if self.buckets is not None:
+            eligible_lengths = [
+                bucket.length for bucket in self.buckets if bucket.batch_size >= batch_size
+            ]
+            if not eligible_lengths:
+                max_bs = max(bucket.batch_size for bucket in self.buckets)
+                raise ValueError(
+                    f"Batch size {batch_size} exceeds maximum configured bucket batch_size "
+                    f"({max_bs})"
+                )
+            target_len = eligible_lengths[-1]
+            for bucket_len in eligible_lengths:
+                if bucket_len >= max_item_len:
+                    target_len = bucket_len
+                    break
+        else:
+            target_len = max_item_len
+
+        dtype = batch[0][0].dtype
+        batch_inputs = torch.full((batch_size, target_len), self.pad_id, dtype=dtype)
+        batch_targets = torch.full((batch_size, target_len), self.pad_id, dtype=dtype)
+        for row, ((inp, tgt), item_len) in enumerate(zip(batch, item_lengths, strict=True)):
+            copy_len = min(item_len, target_len)
+            if copy_len > 0:
+                batch_inputs[row, :copy_len] = inp[:copy_len]
+                batch_targets[row, :copy_len] = tgt[:copy_len]
+
+        return batch_inputs, batch_targets

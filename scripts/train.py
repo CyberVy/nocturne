@@ -151,6 +151,25 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--batch-size", type=int, default=16, help="Micro-batch size.")
     parser.add_argument(
+        "--length-buckets",
+        type=str,
+        default=None,
+        help=(
+            "Optional comma-separated dynamic length buckets as 'length:batch_size' pairs "
+            "(e.g. '2048:4,4096:2,8192:1'). Enables variable-length bucketed batching with "
+            "exact token-normalized gradient accumulation; overrides --batch-size for train "
+            "and uses the largest bucket's batch_size for validation."
+        ),
+    )
+    parser.add_argument(
+        "--no-bucket-warmup",
+        action="store_true",
+        help=(
+            "Disable the one-time CUDA allocator warmup step for the largest bucket when "
+            "--length-buckets is enabled."
+        ),
+    )
+    parser.add_argument(
         "--grad-accum-steps",
         type=int,
         default=4,
@@ -243,6 +262,8 @@ def main(argv: list[str] | None = None) -> int:
         use_length_tokens=use_length_tokens,
         auto_resume=args.auto_resume,
         batch_size=args.batch_size,
+        length_buckets=args.length_buckets,
+        bucket_warmup=not args.no_bucket_warmup,
         grad_accum_steps=args.grad_accum_steps,
         max_steps=args.max_steps,
         learning_rate=args.lr,

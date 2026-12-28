@@ -19,7 +19,13 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader
 from torch.utils.data.distributed import DistributedSampler
 
-from nocturne.data.dataset import PianoSequenceDataset
+from nocturne.data.dataset import (
+    LengthBucket,
+    LengthBucketBatchSampler,
+    LengthBucketCollator,
+    PianoSequenceDataset,
+    parse_length_buckets,
+)
 from nocturne.generate import resolve_device
 from nocturne.model import ModelConfig, PianoTransformer
 from nocturne.tokenizer import PianoTokenizer, TokenizerConfig
@@ -50,6 +56,8 @@ class TrainConfig:
     use_length_tokens: bool = True
     auto_resume: bool = False
     batch_size: int = 16
+    length_buckets: str | None = None
+    bucket_warmup: bool = True
     grad_accum_steps: int = 4
     max_steps: int = 3000
     learning_rate: float = 3e-4
@@ -88,6 +96,17 @@ class TrainConfig:
             )
         if self.batch_size < 1:
             raise ValueError(f"batch_size must be >= 1, got {self.batch_size}")
+        if self.length_buckets is not None:
+            parsed_buckets = parse_length_buckets(self.length_buckets)
+            if parsed_buckets[0].length < min_ctx:
+                raise ValueError(
+                    f"Smallest bucket length ({parsed_buckets[0].length}) must be >= {min_ctx}"
+                )
+            if parsed_buckets[-1].length > self.context_length:
+                raise ValueError(
+                    f"Largest bucket length ({parsed_buckets[-1].length}) exceeds "
+                    f"context_length ({self.context_length})"
+                )
         if self.grad_accum_steps < 1:
             raise ValueError(f"grad_accum_steps must be >= 1, got {self.grad_accum_steps}")
         if self.max_steps < 1:
@@ -507,7 +526,7 @@ def evaluate(
 
 def _cycle_batches(
     loader: DataLoader[tuple[torch.Tensor, torch.Tensor]],
-    sampler: DistributedSampler[Any] | None = None,
+    sampler: DistributedSampler[Any] | LengthBucketBatchSampler | None = None,
 ) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
     epoch = 0
     while True:
@@ -515,6 +534,41 @@ def _cycle_batches(
             sampler.set_epoch(epoch)
         yield from loader
         epoch += 1
+
+
+def _warmup_bucket_allocator(
+    model: PianoTransformer,
+    optimizer: torch.optim.Optimizer,
+    scaler: Any,
+    *,
+    max_bucket: LengthBucket,
+    device: torch.device,
+    autocast_dtype: torch.dtype | None,
+) -> None:
+    """Run one dummy max-bucket forward+backward to pre-reserve CUDA allocator blocks."""
+    non_pad_id = 1 if model.config.pad_token_id == 0 else 0
+    dummy_input = torch.full(
+        (max_bucket.batch_size, max_bucket.length),
+        non_pad_id,
+        dtype=torch.long,
+        device=device,
+    )
+    dummy_target = torch.full(
+        (max_bucket.batch_size, max_bucket.length),
+        non_pad_id,
+        dtype=torch.long,
+        device=device,
+    )
+    was_training = model.training
+    model.train()
+    optimizer.zero_grad(set_to_none=True)
+    with _autocast_context(device, autocast_dtype):
+        _, dummy_loss = model(dummy_input, targets=dummy_target)
+        assert dummy_loss is not None
+    scaler.scale(dummy_loss).backward()
+    optimizer.zero_grad(set_to_none=True)
+    if not was_training:
+        model.eval()
 
 
 def _append_metric(metrics_path: Path, record: dict[str, Any]) -> None:
@@ -585,6 +639,12 @@ def _train_loop(
             print(f"Auto-resuming from existing checkpoint: {latest_path}", flush=True)
     effective_init_from = None if effective_resume_from is not None else init_from
 
+    parsed_buckets = (
+        parse_length_buckets(train_config.length_buckets)
+        if train_config.length_buckets is not None
+        else None
+    )
+
     # With num_workers > 0, let DataLoader seed each worker's PyTorch RNG uniquely from
     # loader_generator so workers do not duplicate random crops or pitch transpositions.
     dataset_seed = (
@@ -608,6 +668,7 @@ def _train_loop(
         max_uncond_style_share=train_config.max_uncond_style_share,
         max_piece_tokens=train_config.max_piece_tokens,
         use_length_tokens=train_config.use_length_tokens,
+        pad_to_context_length=parsed_buckets is None,
     )
     val_dataset = PianoSequenceDataset(
         token_dir=train_config.token_dir,
@@ -836,10 +897,15 @@ def _train_loop(
             if train_config.max_piece_tokens is not None
             else ""
         )
+        if parsed_buckets is not None:
+            bucket_spec = ",".join(f"{b.length}:{b.batch_size}" for b in parsed_buckets)
+            batch_base = f"buckets({bucket_spec})"
+        else:
+            batch_base = str(train_config.batch_size)
         batch_label = (
-            f"{train_config.batch_size}x{train_config.grad_accum_steps}x{dist_ctx.world_size}"
+            f"{batch_base}x{train_config.grad_accum_steps}x{dist_ctx.world_size}"
             if dist_ctx.enabled
-            else f"{train_config.batch_size}x{train_config.grad_accum_steps}"
+            else f"{batch_base}x{train_config.grad_accum_steps}"
         )
         print(
             f"Data: train={len(train_dataset):,} chunks ({train_dataset.num_sequences} seqs), "
@@ -876,61 +942,124 @@ def _train_loop(
         )
 
     pin_memory = device.type == "cuda"
+    pad_id = raw_model.config.pad_token_id
     loader_generator = torch.Generator()
     loader_generator.manual_seed(train_config.seed + start_step + dist_ctx.rank)
 
-    train_sampler: DistributedSampler[Any] | None = None
     val_sampler: DistributedSampler[Any] | None = None
-    if dist_ctx.enabled:
-        train_drop_last = len(train_dataset) >= train_config.batch_size * dist_ctx.world_size
-        train_sampler = DistributedSampler(
-            train_dataset,
+    if dist_ctx.enabled and len(val_dataset) > 0:
+        val_sampler = DistributedSampler(
+            val_dataset,
             num_replicas=dist_ctx.world_size,
             rank=dist_ctx.rank,
-            shuffle=True,
-            seed=train_config.seed + start_step,
-            drop_last=train_drop_last,
+            shuffle=False,
         )
-        val_sampler = (
-            DistributedSampler(
-                val_dataset,
+
+    train_sampler: DistributedSampler[Any] | LengthBucketBatchSampler | None = None
+    if parsed_buckets is not None:
+        bucket_sampler = LengthBucketBatchSampler(
+            train_dataset.chunk_lengths,
+            parsed_buckets,
+            shuffle=True,
+            drop_last=False,
+            seed=train_config.seed + start_step,
+            num_replicas=dist_ctx.world_size,
+            rank=dist_ctx.rank,
+        )
+        if len(bucket_sampler) == 0:
+            raise ValueError(
+                "LengthBucketBatchSampler produced 0 batches for "
+                f"length_buckets='{train_config.length_buckets}'"
+            )
+        train_sampler = bucket_sampler
+        train_loader = DataLoader(
+            train_dataset,
+            batch_sampler=bucket_sampler,
+            collate_fn=LengthBucketCollator(parsed_buckets, pad_id=pad_id),
+            num_workers=train_config.num_workers,
+            pin_memory=pin_memory,
+            generator=loader_generator,
+        )
+        val_batch_size = parsed_buckets[-1].batch_size
+        if dist_ctx.is_master:
+            counts = bucket_sampler.bucket_counts()
+            counts_summary = ", ".join(
+                f"{b.length}:{b.batch_size}->{counts[b.length]:,}" for b in parsed_buckets
+            )
+            print(
+                f"Length buckets: {counts_summary} chunks "
+                f"({len(bucket_sampler):,} batches/epoch/rank) | "
+                f"val_batch_size={val_batch_size}",
+                flush=True,
+            )
+    else:
+        if dist_ctx.enabled:
+            train_drop_last = len(train_dataset) >= train_config.batch_size * dist_ctx.world_size
+            train_sampler = DistributedSampler(
+                train_dataset,
                 num_replicas=dist_ctx.world_size,
                 rank=dist_ctx.rank,
-                shuffle=False,
+                shuffle=True,
+                seed=train_config.seed + start_step,
+                drop_last=train_drop_last,
             )
-            if len(val_dataset) > 0
-            else None
-        )
-    else:
-        train_drop_last = len(train_dataset) >= train_config.batch_size
+        else:
+            train_drop_last = len(train_dataset) >= train_config.batch_size
 
-    train_loader = DataLoader(
-        train_dataset,
-        batch_size=train_config.batch_size,
-        shuffle=train_sampler is None,
-        sampler=train_sampler,
-        num_workers=train_config.num_workers,
-        pin_memory=pin_memory,
-        drop_last=train_drop_last,
-        generator=loader_generator,
-    )
+        train_loader = DataLoader(
+            train_dataset,
+            batch_size=train_config.batch_size,
+            shuffle=train_sampler is None,
+            sampler=train_sampler,
+            num_workers=train_config.num_workers,
+            pin_memory=pin_memory,
+            drop_last=train_drop_last,
+            generator=loader_generator,
+        )
+        val_batch_size = train_config.batch_size
+
     val_loader = DataLoader(
         val_dataset,
-        batch_size=train_config.batch_size,
+        batch_size=val_batch_size,
         shuffle=False,
         sampler=val_sampler,
         num_workers=train_config.num_workers,
         pin_memory=pin_memory,
     )
 
+    if parsed_buckets is not None and train_config.bucket_warmup and device.type == "cuda":
+        max_bucket = parsed_buckets[-1]
+        if dist_ctx.is_master:
+            print(
+                f"Running CUDA allocator warmup for max bucket "
+                f"[{max_bucket.batch_size}, {max_bucket.length}]...",
+                flush=True,
+            )
+        _warmup_bucket_allocator(
+            raw_model,
+            optimizer,
+            scaler,
+            max_bucket=max_bucket,
+            device=device,
+            autocast_dtype=autocast_dtype,
+        )
+
     batch_iter = _cycle_batches(train_loader, sampler=train_sampler)
     model.train()
+
+    use_bucketed = parsed_buckets is not None
+    # Deterministic reference token scale keeps per-micro-batch scaled losses O(1/grad_accum)
+    # for FP16 GradScaler safety, then exact rescaling happens in FP32 after unscale_().
+    ref_step_tokens = (
+        max(b.length * b.batch_size for b in parsed_buckets) * train_config.grad_accum_steps
+        if parsed_buckets is not None
+        else 0
+    )
 
     last_train_loss: float | None = None
     last_val_loss: float | None = None
     interval_start = time.perf_counter()
     interval_tokens = 0
-    pad_id = raw_model.config.pad_token_id
 
     for step in range(start_step + 1, train_config.max_steps + 1):
         lr = get_lr(step - 1, train_config)
@@ -939,13 +1068,15 @@ def _train_loop(
 
         optimizer.zero_grad(set_to_none=True)
         accum_loss = 0.0
+        step_loss_sum = 0.0
         step_tokens = 0
 
         for micro_step in range(train_config.grad_accum_steps):
             input_ids, target_ids = next(batch_iter)
+            valid_tokens = int((target_ids != pad_id).sum().item())
             input_ids = input_ids.to(device, non_blocking=pin_memory)
             target_ids = target_ids.to(device, non_blocking=pin_memory)
-            step_tokens += int((target_ids != pad_id).sum().item())
+            step_tokens += valid_tokens
 
             sync_context = (
                 model.no_sync()
@@ -954,14 +1085,50 @@ def _train_loop(
             )
             with sync_context:
                 with _autocast_context(device, autocast_dtype):
-                    _, loss = model(input_ids, targets=target_ids)
+                    logits, loss = model(input_ids, targets=target_ids)
                     assert loss is not None
-                    scaled_loss = loss / train_config.grad_accum_steps
+                    if use_bucketed:
+                        if valid_tokens == 0:
+                            scaled_loss = logits.sum() * 0.0
+                        else:
+                            scaled_loss = loss * (valid_tokens / ref_step_tokens)
+                    else:
+                        scaled_loss = loss / train_config.grad_accum_steps
 
-                accum_loss += float(loss.item()) / train_config.grad_accum_steps
+                if use_bucketed:
+                    if valid_tokens > 0:
+                        step_loss_sum += float(loss.item()) * valid_tokens
+                else:
+                    accum_loss += float(loss.item()) / train_config.grad_accum_steps
                 scaler.scale(scaled_loss).backward()
 
         scaler.unscale_(optimizer)
+        if use_bucketed:
+            if dist_ctx.enabled:
+                step_stats = torch.tensor(
+                    [step_loss_sum, float(step_tokens)], dtype=torch.float64, device=device
+                )
+                dist.all_reduce(step_stats, op=dist.ReduceOp.SUM)
+                global_loss_sum = float(step_stats[0].item())
+                global_step_tokens = int(step_stats[1].item())
+                if global_step_tokens > 0:
+                    grad_rescale = (ref_step_tokens * dist_ctx.world_size) / global_step_tokens
+                    accum_loss = global_loss_sum / global_step_tokens
+                else:
+                    grad_rescale = 0.0
+                    accum_loss = 0.0
+            elif step_tokens > 0:
+                grad_rescale = ref_step_tokens / step_tokens
+                accum_loss = step_loss_sum / step_tokens
+            else:
+                grad_rescale = 0.0
+                accum_loss = 0.0
+
+            if grad_rescale != 1.0:
+                for param in raw_model.parameters():
+                    if param.grad is not None:
+                        param.grad.mul_(grad_rescale)
+
         if train_config.grad_clip > 0.0:
             grad_norm = float(
                 torch.nn.utils.clip_grad_norm_(
