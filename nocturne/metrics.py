@@ -2,12 +2,14 @@
 
 Single concern owner for inspecting MIDI files and batches to compute musical
 and structural metrics (note density, silence ratios/gaps, pitch range,
-pitch-class entropy, polyphony, sustain pedal rate, and degenerate loop flags).
+pitch-class entropy, Krumhansl-Schmuckler key estimation and segmented tonal
+timelines, polyphony, sustain pedal rate, and degenerate loop flags).
 Decoupled from model generation and audio rendering.
 """
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -18,6 +20,66 @@ import numpy as np
 
 SUSTAIN_CC = 64
 MIDI_EXTENSIONS: frozenset[str] = frozenset({".mid", ".midi"})
+
+# Krumhansl-Schmuckler tonal hierarchy profiles (Krumhansl, 1990).
+KS_MAJOR_PROFILE: np.ndarray = np.array(
+    [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88],
+    dtype=np.float64,
+)
+KS_MINOR_PROFILE: np.ndarray = np.array(
+    [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17],
+    dtype=np.float64,
+)
+MAJOR_KEY_NAMES: tuple[str, ...] = (
+    "C",
+    "Db",
+    "D",
+    "Eb",
+    "E",
+    "F",
+    "F#",
+    "G",
+    "Ab",
+    "A",
+    "Bb",
+    "B",
+)
+MINOR_KEY_NAMES: tuple[str, ...] = (
+    "C",
+    "C#",
+    "D",
+    "Eb",
+    "E",
+    "F",
+    "F#",
+    "G",
+    "G#",
+    "A",
+    "Bb",
+    "B",
+)
+DEFAULT_KS_MIN_NOTES = 4
+DEFAULT_KS_MAX_NOTE_WEIGHT_SEC = 1.5
+DEFAULT_TIMELINE_SEGMENT_SEC = 30.0
+
+# Precomputed zero-mean unit-norm Krumhansl-Schmuckler key template matrix (24 x 12).
+_KS_KEY_LABELS: tuple[str, ...] = tuple(
+    [f"{name} maj" for name in MAJOR_KEY_NAMES] + [f"{name} min" for name in MINOR_KEY_NAMES]
+)
+
+
+def _build_ks_matrix() -> np.ndarray:
+    rows: list[np.ndarray] = []
+    for profile in (KS_MAJOR_PROFILE, KS_MINOR_PROFILE):
+        for root in range(12):
+            rolled = np.roll(profile, root)
+            centered = rolled - float(np.mean(rolled))
+            norm = float(np.linalg.norm(centered))
+            rows.append(centered / norm)
+    return np.stack(rows, axis=0)
+
+
+_KS_NORM_MATRIX: np.ndarray = _build_ks_matrix()
 
 # Default thresholds for degenerate generation failure flags.
 DEFAULT_SILENCE_LOOP_MAX_GAP_SEC = 5.0
@@ -107,9 +169,40 @@ class MidiMetrics:
     pedal_event_rate: float
     repeated_pattern_flag: bool
     silence_loop_flag: bool
+    estimated_key: str | None = None
+    key_correlation: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+@dataclass(frozen=True)
+class TonalSegment:
+    """Segmented musical & Krumhansl-Schmuckler tonal summary for a time window."""
+
+    start_sec: float
+    end_sec: float
+    note_count: int
+    note_density: float
+    mean_velocity: float
+    velocity_std: float
+    min_pitch: int | None
+    max_pitch: int | None
+    mean_pitch: float
+    estimated_key: str | None
+    key_correlation: float
+    pedal_event_count: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class _NoteEvent:
+    onset_sec: float
+    duration_sec: float
+    pitch: int
+    velocity: int
 
 
 @dataclass(frozen=True)
@@ -136,6 +229,42 @@ class BatchMidiSummary:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def estimate_key_ks(
+    pitch_class_weights: Sequence[float] | np.ndarray,
+) -> tuple[str | None, float]:
+    """Estimate musical key via Krumhansl-Schmuckler Pearson correlation over 24 keys.
+
+    Returns ``(key_name, pearson_r)`` such as ``("C# min", 0.82)``, or
+    ``(None, 0.0)`` when the pitch-class profile is empty or constant.
+    """
+    hist = np.asarray(pitch_class_weights, dtype=np.float64)
+    if hist.shape != (12,):
+        raise ValueError(f"pitch_class_weights must have shape (12,), got {hist.shape}")
+    centered = hist - float(np.mean(hist))
+    norm = float(np.linalg.norm(centered))
+    if norm <= 1e-12:
+        return None, 0.0
+    correlations = _KS_NORM_MATRIX @ (centered / norm)
+    best_idx = int(np.argmax(correlations))
+    return _KS_KEY_LABELS[best_idx], float(correlations[best_idx])
+
+
+def _estimate_key_from_notes(
+    notes: Sequence[_NoteEvent],
+    *,
+    min_notes: int = DEFAULT_KS_MIN_NOTES,
+    max_note_weight_sec: float = DEFAULT_KS_MAX_NOTE_WEIGHT_SEC,
+) -> tuple[str | None, float]:
+    """Estimate key from note events weighted by capped duration and velocity."""
+    if len(notes) < min_notes:
+        return None, 0.0
+    hist = np.zeros(12, dtype=np.float64)
+    for note in notes:
+        weight = min(max(note.duration_sec, 0.01), max_note_weight_sec) * (note.velocity / 100.0)
+        hist[note.pitch % 12] += weight
+    return estimate_key_ks(hist)
 
 
 def _compute_pitch_class_entropy(pitches: Sequence[int]) -> float:
@@ -187,6 +316,8 @@ def analyze_midi(
     cfg = thresholds or MetricThresholds()
 
     note_pitches: list[int] = []
+    note_events: list[_NoteEvent] = []
+    active_note_starts: dict[int, list[tuple[float, int]]] = {}
     active_note_counts: dict[int, int] = {}
 
     total_duration_sec = 0.0
@@ -220,12 +351,25 @@ def analyze_midi(
 
         if msg.type == "note_on" and msg.velocity > 0:
             pitch = int(msg.note)
+            velocity = int(msg.velocity)
             note_pitches.append(pitch)
+            active_note_starts.setdefault(pitch, []).append((total_duration_sec, velocity))
             active_note_counts[pitch] = active_note_counts.get(pitch, 0) + 1
             max_polyphony = max(max_polyphony, len(active_note_counts))
             current_silence_sec = 0.0
         elif msg.type == "note_off" or (msg.type == "note_on" and msg.velocity == 0):
             pitch = int(msg.note)
+            starts = active_note_starts.get(pitch)
+            if starts:
+                onset_sec, velocity = starts.pop(0)
+                note_events.append(
+                    _NoteEvent(
+                        onset_sec=onset_sec,
+                        duration_sec=max(0.001, total_duration_sec - onset_sec),
+                        pitch=pitch,
+                        velocity=velocity,
+                    )
+                )
             count = active_note_counts.get(pitch, 0)
             if count <= 1:
                 active_note_counts.pop(pitch, None)
@@ -233,6 +377,18 @@ def analyze_midi(
                 active_note_counts[pitch] = count - 1
         elif msg.type == "control_change" and msg.control == SUSTAIN_CC:
             pedal_event_count += 1
+
+    # Close any hanging notes at EOF so they still contribute to key estimation.
+    for pitch, starts in active_note_starts.items():
+        for onset_sec, velocity in starts:
+            note_events.append(
+                _NoteEvent(
+                    onset_sec=onset_sec,
+                    duration_sec=max(0.001, total_duration_sec - onset_sec),
+                    pitch=pitch,
+                    velocity=velocity,
+                )
+            )
 
     note_count = len(note_pitches)
     note_density = note_count / total_duration_sec if total_duration_sec > 0.0 else 0.0
@@ -251,6 +407,7 @@ def analyze_midi(
         pitch_range = 0
 
     pitch_class_entropy = _compute_pitch_class_entropy(note_pitches)
+    estimated_key, key_correlation = _estimate_key_from_notes(note_events)
     mean_polyphony = (
         polyphony_time_integral / sounding_duration_sec if sounding_duration_sec > 0.0 else 0.0
     )
@@ -291,7 +448,132 @@ def analyze_midi(
         pedal_event_rate=pedal_event_rate,
         repeated_pattern_flag=repeated_pattern_flag,
         silence_loop_flag=silence_loop_flag,
+        estimated_key=estimated_key,
+        key_correlation=key_correlation,
     )
+
+
+def analyze_midi_timeline(
+    midi: mido.MidiFile,
+    *,
+    segment_sec: float = DEFAULT_TIMELINE_SEGMENT_SEC,
+) -> list[TonalSegment]:
+    """Compute a segmented tonal & dynamic timeline over fixed time windows."""
+    if not math.isfinite(segment_sec) or segment_sec <= 0.0:
+        raise ValueError(f"segment_sec must be finite and > 0, got {segment_sec}")
+
+    note_events: list[_NoteEvent] = []
+    pedal_times: list[float] = []
+    active_note_starts: dict[int, list[tuple[float, int]]] = {}
+    total_duration_sec = 0.0
+
+    for msg in midi:
+        delta_sec = max(0.0, float(msg.time))
+        if delta_sec > 0.0:
+            total_duration_sec += delta_sec
+        if msg.is_meta:
+            continue
+        if msg.type == "note_on" and msg.velocity > 0:
+            active_note_starts.setdefault(int(msg.note), []).append(
+                (total_duration_sec, int(msg.velocity))
+            )
+        elif msg.type == "note_off" or (msg.type == "note_on" and msg.velocity == 0):
+            starts = active_note_starts.get(int(msg.note))
+            if starts:
+                onset_sec, velocity = starts.pop(0)
+                note_events.append(
+                    _NoteEvent(
+                        onset_sec=onset_sec,
+                        duration_sec=max(0.001, total_duration_sec - onset_sec),
+                        pitch=int(msg.note),
+                        velocity=velocity,
+                    )
+                )
+        elif msg.type == "control_change" and msg.control == SUSTAIN_CC:
+            pedal_times.append(total_duration_sec)
+
+    for pitch, starts in active_note_starts.items():
+        for onset_sec, velocity in starts:
+            note_events.append(
+                _NoteEvent(
+                    onset_sec=onset_sec,
+                    duration_sec=max(0.001, total_duration_sec - onset_sec),
+                    pitch=pitch,
+                    velocity=velocity,
+                )
+            )
+
+    if total_duration_sec <= 0.0:
+        return []
+
+    num_segments = max(1, int(math.ceil(total_duration_sec / segment_sec)))
+    buckets_notes: list[list[_NoteEvent]] = [[] for _ in range(num_segments)]
+    buckets_pedals: list[int] = [0] * num_segments
+
+    for note in note_events:
+        idx = min(num_segments - 1, int(note.onset_sec // segment_sec))
+        buckets_notes[idx].append(note)
+    for p_time in pedal_times:
+        idx = min(num_segments - 1, int(p_time // segment_sec))
+        buckets_pedals[idx] += 1
+
+    segments: list[TonalSegment] = []
+    for idx in range(num_segments):
+        start_sec = idx * segment_sec
+        end_sec = min(total_duration_sec, (idx + 1) * segment_sec)
+        span_sec = max(1e-6, end_sec - start_sec)
+        seg_notes = buckets_notes[idx]
+        if seg_notes:
+            vels = np.array([n.velocity for n in seg_notes], dtype=np.float64)
+            pitches = np.array([n.pitch for n in seg_notes], dtype=np.int64)
+            est_key, key_r = _estimate_key_from_notes(seg_notes)
+            segments.append(
+                TonalSegment(
+                    start_sec=start_sec,
+                    end_sec=end_sec,
+                    note_count=len(seg_notes),
+                    note_density=len(seg_notes) / span_sec,
+                    mean_velocity=float(np.mean(vels)),
+                    velocity_std=float(np.std(vels)),
+                    min_pitch=int(np.min(pitches)),
+                    max_pitch=int(np.max(pitches)),
+                    mean_pitch=float(np.mean(pitches)),
+                    estimated_key=est_key,
+                    key_correlation=key_r,
+                    pedal_event_count=buckets_pedals[idx],
+                )
+            )
+        else:
+            segments.append(
+                TonalSegment(
+                    start_sec=start_sec,
+                    end_sec=end_sec,
+                    note_count=0,
+                    note_density=0.0,
+                    mean_velocity=0.0,
+                    velocity_std=0.0,
+                    min_pitch=None,
+                    max_pitch=None,
+                    mean_pitch=0.0,
+                    estimated_key=None,
+                    key_correlation=0.0,
+                    pedal_event_count=buckets_pedals[idx],
+                )
+            )
+    return segments
+
+
+def analyze_midi_file_timeline(
+    midi_path: str | Path,
+    *,
+    segment_sec: float = DEFAULT_TIMELINE_SEGMENT_SEC,
+) -> list[TonalSegment]:
+    """Load a MIDI file from disk and compute its segmented tonal & dynamic timeline."""
+    src = Path(midi_path)
+    if not src.is_file():
+        raise FileNotFoundError(f"MIDI file not found: {src}")
+    midi = mido.MidiFile(str(src))
+    return analyze_midi_timeline(midi, segment_sec=segment_sec)
 
 
 def analyze_midi_file(
@@ -425,6 +707,12 @@ def _format_pitch_span(item: MidiMetrics) -> str:
     return f"{item.min_pitch}-{item.max_pitch}({item.pitch_range})"
 
 
+def _format_key(estimated_key: str | None, correlation: float) -> str:
+    if estimated_key is None:
+        return "-"
+    return f"{estimated_key}({correlation:.2f})"
+
+
 def format_metrics_table(
     metrics: Sequence[MidiMetrics],
     summary: BatchMidiSummary | None = None,
@@ -439,6 +727,7 @@ def format_metrics_table(
         "MaxGap",
         "Pitch(Rng)",
         "PCEnt",
+        "Key(r)",
         "Poly(m/M)",
         "Ped/s",
         "Flags",
@@ -453,6 +742,7 @@ def format_metrics_table(
             f"{item.max_consecutive_silence_sec:.2f}s",
             _format_pitch_span(item),
             f"{item.pitch_class_entropy:.2f}",
+            _format_key(item.estimated_key, item.key_correlation),
             f"{item.mean_polyphony:.2f}/{item.max_polyphony}",
             f"{item.pedal_event_rate:.2f}",
             _format_flags(item),
@@ -466,6 +756,8 @@ def format_metrics_table(
             f"rep={summary.repeated_pattern_count}/{summary.file_count} "
             f"sil={summary.silence_loop_count}/{summary.file_count}"
         )
+        valid_r = [item.key_correlation for item in metrics if item.estimated_key is not None]
+        mean_r_str = f"avg(r={sum(valid_r) / len(valid_r):.2f})" if valid_r else "-"
         summary_row = (
             f"SUMMARY ({summary.file_count} files)",
             f"{summary.mean_note_count:.1f}",
@@ -475,6 +767,7 @@ def format_metrics_table(
             f"{summary.max_consecutive_silence_sec:.2f}s",
             f"avg({summary.mean_pitch_range:.1f})",
             f"{summary.mean_pitch_class_entropy:.2f}",
+            mean_r_str,
             f"{summary.mean_polyphony:.2f}/{summary.max_polyphony}",
             f"{summary.mean_pedal_event_rate:.2f}",
             flag_summary,
@@ -499,3 +792,55 @@ def format_metrics_table(
         lines.append(separator)
         lines.append(render_row(summary_row))
     return "\n".join(lines)
+
+
+def _format_mmss(sec: float) -> str:
+    total = int(round(sec))
+    return f"{total // 60}:{total % 60:02d}"
+
+
+def format_tonal_timeline(
+    name: str,
+    segments: Sequence[TonalSegment],
+    *,
+    global_key: str | None = None,
+    global_correlation: float = 0.0,
+) -> str:
+    """Format a per-file segmented Krumhansl-Schmuckler tonal & dynamic timeline."""
+    key_desc = _format_key(global_key, global_correlation)
+    title = f"TONAL TIMELINE: {name} | Global Key: {key_desc}"
+    if not segments:
+        return f"{title}\n  (no timed events)"
+
+    headers = ("Window", "Notes", "Dens", "Vel(m±s)", "Pitch(min-max/avg)", "Key(r)", "PedEv")
+    rows: list[tuple[str, ...]] = []
+    for seg in segments:
+        window = f"{_format_mmss(seg.start_sec)}-{_format_mmss(seg.end_sec)}"
+        if seg.note_count == 0:
+            rows.append((window, "0", "0.00", "-", "-", "-", str(seg.pedal_event_count)))
+        else:
+            vel_str = f"{seg.mean_velocity:.1f}±{seg.velocity_std:.1f}"
+            pitch_str = f"{seg.min_pitch}-{seg.max_pitch}({seg.mean_pitch:.1f})"
+            rows.append(
+                (
+                    window,
+                    str(seg.note_count),
+                    f"{seg.note_density:.2f}",
+                    vel_str,
+                    pitch_str,
+                    _format_key(seg.estimated_key, seg.key_correlation),
+                    str(seg.pedal_event_count),
+                )
+            )
+
+    all_rows = [headers, *rows]
+    widths = [max(len(row[col]) for row in all_rows) for col in range(len(headers))]
+
+    def render_row(row: tuple[str, ...]) -> str:
+        cells = [row[0].ljust(widths[0])]
+        for col in range(1, len(headers)):
+            cells.append(row[col].rjust(widths[col]))
+        return "  ".join(cells)
+
+    separator = "-" * len(render_row(headers))
+    return "\n".join([title, render_row(headers), separator, *(render_row(r) for r in rows)])
