@@ -140,6 +140,24 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional cap on consecutive TIME_SHIFT tokens (e.g., 2 caps silence at <=4s, 4 at <=8s).",
     )
     parser.add_argument(
+        "--max-silence-sec",
+        type=float,
+        default=None,
+        help=(
+            "Optional cap on true acoustic silence (seconds after the last sounding note ends) "
+            "before blocking TIME_SHIFT/PEDAL tokens (e.g., 6.0)."
+        ),
+    )
+    parser.add_argument(
+        "--max-silent-pedals",
+        type=int,
+        default=None,
+        help=(
+            "Optional cap on sustain pedal events without an intervening NOTE_ON (e.g., 2); "
+            "also suppresses redundant same-state pedal tokens."
+        ),
+    )
+    parser.add_argument(
         "--style",
         type=str,
         default="uncond",
@@ -267,6 +285,8 @@ def main(argv: list[str] | None = None) -> int:
         dry_allowed_length=args.dry_allowed_length,
         dry_penalty_last_n=args.dry_penalty_last_n,
         max_consecutive_time_shifts=args.max_consecutive_time_shifts,
+        max_silence_sec=args.max_silence_sec,
+        max_silent_pedals=args.max_silent_pedals,
         style=args.style,
         style_curve=args.style_curve,
         style_blend=args.style_blend,
@@ -317,6 +337,12 @@ def main(argv: list[str] | None = None) -> int:
         else ""
     )
 
+    silence_desc = ""
+    if config.max_silence_sec is not None:
+        silence_desc += f", max_silence={config.max_silence_sec:g}s"
+    if config.max_silent_pedals is not None:
+        silence_desc += f", max_silent_pedals={config.max_silent_pedals}"
+
     prompt_len = (len(prompt_tokens) + prefix_len) if prompt_tokens is not None else prefix_len + 1
     prompt_desc = (
         f"prompt={args.prompt_midi} ({prompt_len} tokens)"
@@ -329,7 +355,7 @@ def main(argv: list[str] | None = None) -> int:
         f"max_new_tokens={config.max_new_tokens}, temp={config.temperature}, "
         f"top_k={config.top_k}, top_p={config.top_p}, "
         f"rep_penalty={config.repetition_penalty}{dry_desc}, "
-        f"max_ts={config.max_consecutive_time_shifts}, "
+        f"max_ts={config.max_consecutive_time_shifts}{silence_desc}, "
         f"use_cache={config.use_cache}, seed={config.seed}",
         flush=True,
     )

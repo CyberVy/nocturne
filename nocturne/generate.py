@@ -468,6 +468,8 @@ class GenerationConfig:
     dry_allowed_length: int = 8
     dry_penalty_last_n: int = 2048
     max_consecutive_time_shifts: int | None = None
+    max_silence_sec: float | None = None
+    max_silent_pedals: int | None = None
     style: str = "uncond"
     style_curve: str | None = None
     style_blend: str = "poe"
@@ -512,6 +514,17 @@ class GenerationConfig:
             raise ValueError(
                 "max_consecutive_time_shifts must be >= 1 when set, "
                 f"got {self.max_consecutive_time_shifts}"
+            )
+        if self.max_silence_sec is not None and (
+            not math.isfinite(self.max_silence_sec) or self.max_silence_sec <= 0.0
+        ):
+            raise ValueError(
+                f"max_silence_sec must be finite and > 0.0 when set, got {self.max_silence_sec}"
+            )
+        if self.max_silent_pedals is not None and self.max_silent_pedals < 0:
+            raise ValueError(
+                "max_silent_pedals must be >= 0 when set, "
+                f"got {self.max_silent_pedals}"
             )
         if self.target_duration_sec is not None and (
             not math.isfinite(self.target_duration_sec) or self.target_duration_sec <= 0.0
@@ -799,6 +812,100 @@ def _time_shift_bins_tensor(
 ) -> torch.Tensor:
     """Return a 1D long tensor mapping TIME_SHIFT bin index -> milliseconds."""
     return torch.tensor(tokenizer.time_shift_bins_ms, dtype=torch.long, device=device)
+
+
+def _duration_bins_tensor(
+    tokenizer: PianoTokenizer,
+    device: torch.device,
+) -> torch.Tensor:
+    """Return a 1D long tensor mapping DURATION bin index -> milliseconds."""
+    return torch.tensor(tokenizer.duration_bins_ms, dtype=torch.long, device=device)
+
+
+def _init_silence_pedal_state(
+    sequences: torch.Tensor,
+    tokenizer: PianoTokenizer,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Scan prompt sequences to initialize acoustic-silence and pedal guard tensors.
+
+    Mirrors ``PianoTokenizer.decode_tokens`` note/duration/pedal semantics and returns
+    ``(max_note_end_ms, pending_note_onset_ms, silent_pedals, pedal_on, prev_is_velocity)``.
+    """
+    device = sequences.device
+    note_start = tokenizer.note_on_offset
+    note_end = tokenizer.duration_offset
+    dur_start = tokenizer.duration_offset
+    dur_end = tokenizer.velocity_offset
+    vel_start = tokenizer.velocity_offset
+    vel_end = tokenizer.time_shift_offset
+    ts_start = tokenizer.time_shift_offset
+    ts_end = tokenizer.pedal_off_id
+    pedal_off_id = tokenizer.pedal_off_id
+    pedal_on_id = tokenizer.pedal_on_id
+    dur_bins = tokenizer.duration_bins_ms
+    ts_bins = tokenizer.time_shift_bins_ms
+    default_dur_ms = int(tokenizer.config.default_duration_ms)
+
+    max_ends: list[int] = []
+    pending_onsets: list[int] = []
+    s_pedals_list: list[int] = []
+    pedal_on_list: list[bool] = []
+    prev_vel_list: list[bool] = []
+
+    for row in sequences.tolist():
+        cur_ms = 0
+        end_ms = 0
+        pending_onset = -1
+        s_pedals = 0
+        p_on = False
+        last_vel = False
+        for raw_tok in row:
+            tok = int(raw_tok)
+            if dur_start <= tok < dur_end:
+                if pending_onset >= 0:
+                    end_ms = max(end_ms, pending_onset + dur_bins[tok - dur_start])
+                    pending_onset = -1
+                last_vel = False
+                continue
+            if pending_onset >= 0:
+                end_ms = max(end_ms, pending_onset + default_dur_ms)
+                pending_onset = -1
+            if note_start <= tok < note_end:
+                pending_onset = cur_ms
+                end_ms = max(end_ms, cur_ms)
+                s_pedals = 0
+                last_vel = False
+            elif vel_start <= tok < vel_end:
+                last_vel = True
+            elif ts_start <= tok < ts_end:
+                cur_ms += ts_bins[tok - ts_start]
+                last_vel = False
+            elif tok == pedal_off_id:
+                if p_on:
+                    p_on = False
+                    s_pedals += 1
+                last_vel = False
+            elif tok == pedal_on_id:
+                if not p_on:
+                    p_on = True
+                    s_pedals += 1
+                last_vel = False
+            else:
+                last_vel = False
+
+        max_ends.append(end_ms)
+        pending_onsets.append(pending_onset)
+        s_pedals_list.append(s_pedals)
+        pedal_on_list.append(p_on)
+        prev_vel_list.append(last_vel)
+
+    return (
+        torch.tensor(max_ends, dtype=torch.long, device=device),
+        torch.tensor(pending_onsets, dtype=torch.long, device=device),
+        torch.tensor(s_pedals_list, dtype=torch.long, device=device),
+        torch.tensor(pedal_on_list, dtype=torch.bool, device=device),
+        torch.tensor(prev_vel_list, dtype=torch.bool, device=device),
+    )
 
 
 def _compute_elapsed_ms(
@@ -1146,14 +1253,32 @@ def generate_tokens(
         device=resolved_device,
     )
 
+    note_start = active_tokenizer.note_on_offset
+    note_end = active_tokenizer.duration_offset
+    dur_start = active_tokenizer.duration_offset
+    dur_end = active_tokenizer.velocity_offset
+    vel_start = active_tokenizer.velocity_offset
+    vel_end = active_tokenizer.time_shift_offset
     ts_start = active_tokenizer.time_shift_offset
     ts_end = active_tokenizer.pedal_off_id
-    needs_elapsed_ms = cfg.target_duration_sec is not None or schedule.is_dynamic
+    pedal_off_id = active_tokenizer.pedal_off_id
+    pedal_on_id = active_tokenizer.pedal_on_id
+
+    needs_silence_guard = cfg.max_silence_sec is not None
+    needs_pedal_guard = cfg.max_silent_pedals is not None
+    needs_silence_pedal_state = needs_silence_guard or needs_pedal_guard
+    needs_elapsed_ms = (
+        cfg.target_duration_sec is not None or schedule.is_dynamic or needs_silence_pedal_state
+    )
     needs_ts_tracking = cfg.max_consecutive_time_shifts is not None or needs_elapsed_ms
     if needs_ts_tracking and ts_end > vocab_size:
         raise ValueError(
             f"Time-shift token range [{ts_start}, {ts_end}) exceeds "
             f"model vocab_size ({vocab_size})"
+        )
+    if needs_silence_pedal_state and pedal_on_id >= vocab_size:
+        raise ValueError(
+            f"Pedal token ID ({pedal_on_id}) exceeds model vocab_size ({vocab_size})"
         )
     consecutive_ts: torch.Tensor | None = (
         _count_trailing_time_shifts(sequences, ts_start, ts_end)
@@ -1166,6 +1291,30 @@ def generate_tokens(
     elapsed_ms: torch.Tensor | None = (
         _compute_elapsed_ms(sequences, active_tokenizer, ts_bins_ms) if needs_elapsed_ms else None
     )
+    dur_bins_ms: torch.Tensor | None = (
+        _duration_bins_tensor(active_tokenizer, resolved_device)
+        if needs_silence_pedal_state
+        else None
+    )
+    default_dur_ms = int(active_tokenizer.config.default_duration_ms)
+    if needs_silence_pedal_state:
+        (
+            max_note_end_ms,
+            pending_note_onset_ms,
+            silent_pedals,
+            pedal_on,
+            prev_is_velocity,
+        ) = _init_silence_pedal_state(sequences, active_tokenizer)
+    else:
+        max_note_end_ms = None
+        pending_note_onset_ms = None
+        silent_pedals = None
+        pedal_on = None
+        prev_is_velocity = None
+    max_silence_ms: int | None = (
+        int(round(cfg.max_silence_sec * 1000.0)) if cfg.max_silence_sec is not None else None
+    )
+    min_ts_ms: int = int(active_tokenizer.time_shift_bins_ms[0])
     target_duration_ms = (
         cfg.target_duration_sec * 1000.0 if cfg.target_duration_sec is not None else None
     )
@@ -1312,6 +1461,58 @@ def generate_tokens(
                     blocked_rows.unsqueeze(1), float("-inf")
                 )
 
+            if needs_silence_pedal_state:
+                assert elapsed_ms is not None
+                assert ts_bins_ms is not None
+                assert max_note_end_ms is not None
+                assert pending_note_onset_ms is not None
+                assert silent_pedals is not None
+                assert pedal_on is not None
+                assert prev_is_velocity is not None
+                next_logits = next_logits.clone()
+                # Suppress v3 no-op / chatter tokens that cannot advance musical state:
+                # redundant same-state pedals, dangling DURATIONs, and back-to-back VELOCITYs.
+                next_logits[:, pedal_on_id] = next_logits[:, pedal_on_id].masked_fill(
+                    pedal_on, float("-inf")
+                )
+                next_logits[:, pedal_off_id] = next_logits[:, pedal_off_id].masked_fill(
+                    ~pedal_on, float("-inf")
+                )
+                no_pending_note = pending_note_onset_ms < 0
+                next_logits[:, dur_start:dur_end] = next_logits[:, dur_start:dur_end].masked_fill(
+                    no_pending_note.unsqueeze(1), float("-inf")
+                )
+                next_logits[:, vel_start:vel_end] = next_logits[:, vel_start:vel_end].masked_fill(
+                    prev_is_velocity.unsqueeze(1), float("-inf")
+                )
+                if cfg.max_silent_pedals is not None:
+                    pedal_capped = silent_pedals >= cfg.max_silent_pedals
+                    next_logits[:, pedal_off_id : pedal_on_id + 1] = next_logits[
+                        :, pedal_off_id : pedal_on_id + 1
+                    ].masked_fill(pedal_capped.unsqueeze(1), float("-inf"))
+                if max_silence_ms is not None:
+                    effective_end_ms = torch.where(
+                        pending_note_onset_ms >= 0,
+                        torch.maximum(max_note_end_ms, pending_note_onset_ms + default_dur_ms),
+                        max_note_end_ms,
+                    )
+                    projected_silence = (
+                        elapsed_ms.unsqueeze(1)
+                        + ts_bins_ms.unsqueeze(0)
+                        - effective_end_ms.unsqueeze(1)
+                    )
+                    ts_overflow = projected_silence > max_silence_ms
+                    next_logits[:, ts_start:ts_end] = next_logits[:, ts_start:ts_end].masked_fill(
+                        ts_overflow, float("-inf")
+                    )
+                    silence_blocked = (
+                        (elapsed_ms + min_ts_ms - effective_end_ms) > max_silence_ms
+                    ) & no_pending_note
+                    if bool(silence_blocked.any().item()):
+                        next_logits[:, pedal_off_id : pedal_on_id + 1] = next_logits[
+                            :, pedal_off_id : pedal_on_id + 1
+                        ].masked_fill(silence_blocked.unsqueeze(1), float("-inf"))
+
             forbidden = (
                 forbidden_with_eos
                 if (not cfg.allow_eos or step < cfg.min_new_tokens)
@@ -1329,7 +1530,7 @@ def generate_tokens(
             next_tokens = torch.where(finished.unsqueeze(1), cfg.pad_token_id, next_tokens)
             sequences = torch.cat([sequences, next_tokens], dim=1)
 
-            if consecutive_ts is not None or elapsed_ms is not None:
+            if consecutive_ts is not None or elapsed_ms is not None or needs_silence_pedal_state:
                 sampled_ids = next_tokens.squeeze(1)
                 is_ts = (sampled_ids >= ts_start) & (sampled_ids < ts_end)
                 if consecutive_ts is not None:
@@ -1340,6 +1541,46 @@ def generate_tokens(
                     assert ts_bins_ms is not None
                     bin_indices = (sampled_ids - ts_start).clamp(0, ts_bins_ms.numel() - 1)
                     elapsed_ms = elapsed_ms + torch.where(is_ts, ts_bins_ms[bin_indices], 0)
+                if needs_silence_pedal_state:
+                    assert elapsed_ms is not None
+                    assert dur_bins_ms is not None
+                    assert max_note_end_ms is not None
+                    assert pending_note_onset_ms is not None
+                    assert silent_pedals is not None
+                    assert pedal_on is not None
+                    assert prev_is_velocity is not None
+                    is_dur = (sampled_ids >= dur_start) & (sampled_ids < dur_end)
+                    has_pending = pending_note_onset_ms >= 0
+                    dur_idx = (sampled_ids - dur_start).clamp(0, dur_bins_ms.numel() - 1)
+                    resolved_dur = torch.where(is_dur, dur_bins_ms[dur_idx], default_dur_ms)
+                    candidate_end = pending_note_onset_ms + resolved_dur
+                    max_note_end_ms = torch.where(
+                        has_pending, torch.maximum(max_note_end_ms, candidate_end), max_note_end_ms
+                    )
+                    pending_note_onset_ms = torch.where(
+                        has_pending,
+                        torch.full_like(pending_note_onset_ms, -1),
+                        pending_note_onset_ms,
+                    )
+                    is_note_on = (sampled_ids >= note_start) & (sampled_ids < note_end)
+                    pending_note_onset_ms = torch.where(
+                        is_note_on, elapsed_ms, pending_note_onset_ms
+                    )
+                    max_note_end_ms = torch.where(
+                        is_note_on, torch.maximum(max_note_end_ms, elapsed_ms), max_note_end_ms
+                    )
+                    silent_pedals = torch.where(
+                        is_note_on, torch.zeros_like(silent_pedals), silent_pedals
+                    )
+                    turned_on = (sampled_ids == pedal_on_id) & (~pedal_on)
+                    turned_off = (sampled_ids == pedal_off_id) & pedal_on
+                    pedal_on = torch.where(
+                        turned_on,
+                        torch.ones_like(pedal_on),
+                        torch.where(turned_off, torch.zeros_like(pedal_on), pedal_on),
+                    )
+                    silent_pedals = silent_pedals + (turned_on | turned_off).to(dtype=torch.long)
+                    prev_is_velocity = (sampled_ids >= vel_start) & (sampled_ids < vel_end)
 
             reached_eos = (
                 (next_tokens.squeeze(1) == cfg.eos_token_id)

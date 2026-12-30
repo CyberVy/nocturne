@@ -2147,3 +2147,212 @@ def test_multi_style_blending_and_morphing_cli(tmp_path: Path) -> None:
             check=False,
         )
         assert proc.returncode != 0, f"Expected failure for {extra_args}, got rc=0"
+
+
+def test_silence_and_pedal_guards_cli(tmp_path: Path) -> None:
+    """Black-box CLI test for --max-silence-sec and --max-silent-pedals guards."""
+    from nocturne.metrics import analyze_midi_file
+    from nocturne.model import ModelConfig, PianoTransformer
+    from nocturne.tokenizer import PianoTokenizer, TokenizerConfig
+
+    tokenizer = PianoTokenizer(TokenizerConfig(include_length_tokens=True))
+    torch.manual_seed(13)
+    model_cfg = ModelConfig(
+        vocab_size=tokenizer.vocab_size,
+        max_seq_len=32,
+        d_model=32,
+        n_layers=1,
+        n_heads=2,
+        d_ff=64,
+        dropout=0.0,
+    )
+    model = PianoTransformer(model_cfg)
+    # Build a deterministic biased checkpoint whose tied lm_head strictly ranks
+    # TIME_SHIFT_2000ms > TIME_SHIFT_1000ms > PEDAL_ON > PEDAL_OFF > EOS > VEL > NOTE_ON > DUR.
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if "weight" in name and ("norm" in name or "ln" in name):
+                param.fill_(1.0)
+            else:
+                param.zero_()
+        model.token_embedding.weight[:, 0] = 1.0
+        ts_2000 = tokenizer.name_to_token("TIME_SHIFT_2000ms")
+        ts_1000 = tokenizer.name_to_token("TIME_SHIFT_1000ms")
+        model.token_embedding.weight[ts_2000, 0] = 8.0
+        model.token_embedding.weight[ts_1000, 0] = 7.5
+        model.token_embedding.weight[tokenizer.pedal_on_id, 0] = 7.0
+        model.token_embedding.weight[tokenizer.pedal_off_id, 0] = 6.5
+        model.token_embedding.weight[tokenizer.eos_id, 0] = 5.0
+        model.token_embedding.weight[tokenizer.velocity_offset + 8, 0] = 4.0
+        model.token_embedding.weight[tokenizer.note_on_offset + 39, 0] = 3.5
+        model.token_embedding.weight[tokenizer.duration_offset + 15, 0] = 3.0
+
+    ckpt_path = tmp_path / "pedal_protester_ckpt.pt"
+    torch.save(
+        {
+            "model_state_dict": model.state_dict(),
+            "model_config": model_cfg.to_dict(),
+            "tokenizer_config": tokenizer.config.to_dict(),
+        },
+        ckpt_path,
+    )
+
+    # 1) Without guards + --no-eos: greedy decoding stalls in pure TIME_SHIFT_2000ms silence.
+    unguarded_mid = tmp_path / "unguarded.mid"
+    _run_cli(
+        "scripts/generate.py",
+        "--checkpoint",
+        str(ckpt_path),
+        "--output",
+        str(unguarded_mid),
+        "--max-new-tokens",
+        "20",
+        "--no-eos",
+        "--temperature",
+        "0.0",
+        "--device",
+        "cpu",
+    )
+    unguarded_metrics = analyze_midi_file(unguarded_mid)
+    assert unguarded_metrics.note_count == 0
+    assert unguarded_metrics.duration_sec >= 30.0
+
+    # 2) With --max-silence-sec 2.0 --max-silent-pedals 1 --no-eos:
+    #    forced to emit notes, silence strictly <= 2.0s, and cached == --no-cache.
+    guarded_cached = tmp_path / "guarded_cached.mid"
+    guarded_uncached = tmp_path / "guarded_uncached.mid"
+    common_guard_args = (
+        "--checkpoint",
+        str(ckpt_path),
+        "--max-new-tokens",
+        "40",
+        "--no-eos",
+        "--temperature",
+        "0.0",
+        "--max-silence-sec",
+        "2.0",
+        "--max-silent-pedals",
+        "1",
+        "--device",
+        "cpu",
+    )
+    guard_proc = _run_cli(
+        "scripts/generate.py",
+        "--output",
+        str(guarded_cached),
+        *common_guard_args,
+    )
+    assert "max_silence=2s" in guard_proc.stdout
+    assert "max_silent_pedals=1" in guard_proc.stdout
+    _run_cli(
+        "scripts/generate.py",
+        "--output",
+        str(guarded_uncached),
+        "--no-cache",
+        *common_guard_args,
+    )
+    assert guarded_cached.read_bytes() == guarded_uncached.read_bytes()
+
+    guarded_metrics = analyze_midi_file(guarded_cached)
+    assert guarded_metrics.note_count >= 5
+    assert guarded_metrics.max_consecutive_silence_sec <= 2.05
+
+    # Verify MIDI never emits >1 sustain pedal event between notes or consecutive duplicates.
+    mid = mido.MidiFile(guarded_cached)
+    silent_pedals = 0
+    last_pedal_on: bool | None = None
+    for msg in mid:
+        if msg.type == "note_on" and msg.velocity > 0:
+            silent_pedals = 0
+        elif msg.type == "control_change" and msg.control == 64:
+            is_on = msg.value >= 64
+            assert is_on != last_pedal_on, "Unexpected redundant consecutive pedal state"
+            last_pedal_on = is_on
+            silent_pedals += 1
+            assert silent_pedals <= 1, f"Exceeded max_silent_pedals=1 ({silent_pedals})"
+
+    # 3) With EOS allowed: silence guard lets model cleanly terminate via EOS instead of stalling.
+    eos_mid = tmp_path / "guarded_eos.mid"
+    eos_proc = _run_cli(
+        "scripts/generate.py",
+        "--checkpoint",
+        str(ckpt_path),
+        "--output",
+        str(eos_mid),
+        "--max-new-tokens",
+        "40",
+        "--temperature",
+        "0.0",
+        "--max-silence-sec",
+        "2.0",
+        "--max-silent-pedals",
+        "2",
+        "--device",
+        "cpu",
+    )
+    assert "(EOS)" in eos_proc.stdout
+    eos_metrics = analyze_midi_file(eos_mid)
+    assert eos_metrics.duration_sec <= 2.05
+
+    # 4) Prompt continuation with a 4.0s ringing note: --max-silence-sec 1.0 must allow the note
+    #    to ring its full 4.0s plus up to 1.0s true silence (total >= 4.5s, <= 5.05s) before EOS.
+    prompt_mid = tmp_path / "long_note_prompt.mid"
+    prompt_file = mido.MidiFile(ticks_per_beat=480)
+    prompt_track = mido.MidiTrack()
+    prompt_track.append(mido.MetaMessage("set_tempo", tempo=500_000, time=0))
+    prompt_track.append(mido.Message("note_on", note=60, velocity=64, time=0))
+    prompt_track.append(mido.Message("note_off", note=60, velocity=0, time=3840))  # 4.0s
+    prompt_file.tracks.append(prompt_track)
+    prompt_file.save(prompt_mid)
+
+    cont_cached = tmp_path / "cont_cached.mid"
+    cont_uncached = tmp_path / "cont_uncached.mid"
+    cont_args = (
+        "--checkpoint",
+        str(ckpt_path),
+        "--prompt-midi",
+        str(prompt_mid),
+        "--max-new-tokens",
+        "30",
+        "--temperature",
+        "0.0",
+        "--max-silence-sec",
+        "1.0",
+        "--max-silent-pedals",
+        "2",
+        "--device",
+        "cpu",
+    )
+    cont_proc = _run_cli("scripts/generate.py", "--output", str(cont_cached), *cont_args)
+    assert "(EOS)" in cont_proc.stdout
+    _run_cli("scripts/generate.py", "--output", str(cont_uncached), "--no-cache", *cont_args)
+    assert cont_cached.read_bytes() == cont_uncached.read_bytes()
+    cont_metrics = analyze_midi_file(cont_cached)
+    assert 4.5 <= cont_metrics.duration_sec <= 5.05
+
+    # 5) Invalid CLI arguments rejected cleanly.
+    for bad_args in (
+        ("--max-silence-sec", "0"),
+        ("--max-silence-sec", "-2.5"),
+        ("--max-silent-pedals", "-1"),
+    ):
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "scripts/generate.py"),
+                "--checkpoint",
+                str(ckpt_path),
+                "--output",
+                str(tmp_path / "bad_guard.mid"),
+                "--max-new-tokens",
+                "8",
+                "--device",
+                "cpu",
+                *bad_args,
+            ],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode != 0, f"Expected failure for {bad_args}, got rc=0"
