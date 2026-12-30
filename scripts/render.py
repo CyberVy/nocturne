@@ -1,4 +1,4 @@
-"""CLI entry point for rendering MIDI files to WAV/MP3 audio previews via FluidSynth."""
+"""CLI entry point for rendering MIDI files to WAV/MP3 via sfizz (.sfz) or FluidSynth (.sf2)."""
 
 from __future__ import annotations
 
@@ -9,11 +9,13 @@ from pathlib import Path
 
 from nocturne.render import (
     DEFAULT_LOCAL_SOUNDFONT_DIR,
+    VALID_BACKENDS,
     RenderConfig,
     download_concert_grand_soundfont,
     find_default_soundfont,
     render_directory,
     render_midi_to_wav,
+    resolve_render_backend,
 )
 
 
@@ -82,9 +84,15 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help=(
-            "Path to a .sf2 SoundFont "
-            "(priority: --soundfont > NOCTURNE_SOUNDFONT > data/soundfonts/*.sf2 > system GM)."
+            "Path to a .sfz instrument or .sf2 SoundFont "
+            "(priority: --soundfont > NOCTURNE_SOUNDFONT > data/soundfonts/*.sfz > *.sf2 > GM)."
         ),
+    )
+    parser.add_argument(
+        "--backend",
+        choices=VALID_BACKENDS,
+        default="auto",
+        help="Synthesis backend: auto (by extension), sfizz (.sfz), or fluidsynth (.sf2).",
     )
     parser.add_argument(
         "--download-soundfont",
@@ -113,6 +121,23 @@ def build_parser() -> argparse.ArgumentParser:
         "--fluidsynth-bin",
         default="fluidsynth",
         help="FluidSynth executable name or path (default: fluidsynth).",
+    )
+    parser.add_argument(
+        "--sfizz-bin",
+        default=None,
+        help="Optional path to sfizz_render (auto-detected in PATH and data/tools/sfizz/).",
+    )
+    parser.add_argument(
+        "--sfizz-quality",
+        type=int,
+        default=2,
+        help="sfizz resampling quality (default: 2).",
+    )
+    parser.add_argument(
+        "--sfizz-polyphony",
+        type=int,
+        default=128,
+        help="sfizz maximum polyphony (default: 128).",
     )
     parser.add_argument(
         "--mp3",
@@ -154,12 +179,16 @@ def main(argv: list[str] | None = None) -> int:
     soundfont = (
         args.soundfont
         or downloaded_sf2
-        or find_default_soundfont(soundfont_dir=args.soundfont_dir)
+        or find_default_soundfont(
+            soundfont_dir=args.soundfont_dir,
+            backend=args.backend,
+            sfizz_bin=args.sfizz_bin,
+        )
     )
     if soundfont is None:
         raise FileNotFoundError(
-            "No SoundFont specified and no default .sf2 found. "
-            "Pass --soundfont /path/to/piano.sf2 or run with --download-soundfont."
+            "No instrument specified and no default .sfz/.sf2 found. "
+            "Pass --soundfont /path/to/piano.sfz (or .sf2) or run with --download-soundfont."
         )
 
     config = RenderConfig(
@@ -167,9 +196,14 @@ def main(argv: list[str] | None = None) -> int:
         sample_rate=args.sample_rate,
         gain=args.gain,
         fluidsynth_bin=args.fluidsynth_bin,
+        sfizz_bin=args.sfizz_bin,
+        backend=args.backend,
+        sfizz_quality=args.sfizz_quality,
+        sfizz_polyphony=args.sfizz_polyphony,
     )
 
-    print(f"Using SoundFont: {soundfont}")
+    active_backend = resolve_render_backend(soundfont, args.backend)
+    print(f"Using {active_backend}: {soundfont}")
     if args.input_path.is_dir():
         wav_paths = render_directory(args.input_path, args.output, config=config)
         for wav_path in wav_paths:
