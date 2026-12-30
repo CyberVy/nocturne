@@ -8,6 +8,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -395,11 +396,90 @@ def cmd_pull_ckpt(args: argparse.Namespace) -> int:
             pulled += 1
 
     if pulled == 0:
+        if args.allow_missing:
+            print(
+                f"No remote checkpoint found at {args.repo}/{path_in_repo or '(root)'}; "
+                "starting fresh.",
+                flush=True,
+            )
+            return 0
         raise RuntimeError(
             f"No checkpoint files downloaded from {args.repo}/{path_in_repo or '(root)'}"
         )
     print(f"Checkpoint ready at {run_dir}", flush=True)
     return 0
+
+
+def _checkpoint_snapshot(
+    run_dir: Path, watched_files: tuple[str, ...]
+) -> tuple[tuple[str, int, int], ...]:
+    snap: list[tuple[str, int, int]] = []
+    for name in watched_files:
+        path = run_dir / name
+        if path.is_file():
+            st = path.stat()
+            snap.append((name, st.st_mtime_ns, st.st_size))
+    return tuple(snap)
+
+
+def cmd_watch_ckpt(args: argparse.Namespace) -> int:
+    """Poll run_dir and push updated checkpoints directly to HF Hub."""
+    _import_hf()
+    _require_token(args.token)
+    run_dir = Path(args.run_dir)
+    watched_files = (
+        ("best_inference.pt", CKPT_LATEST_FILE) if args.include_latest else ("best_inference.pt",)
+    )
+    poll_interval = max(5.0, float(args.poll_interval))
+    settle_seconds = max(0.0, float(args.settle_seconds))
+
+    last_snap = _checkpoint_snapshot(run_dir, watched_files)
+    print(
+        f"[{time.strftime('%H:%M:%S')}] Watching {run_dir} -> "
+        f"{args.repo}/{args.path_in_repo.strip('/') or '(root)'} "
+        f"(files={', '.join(watched_files)}, poll={poll_interval:.0f}s)",
+        flush=True,
+    )
+
+    push_args = argparse.Namespace(
+        repo=args.repo,
+        run_dir=str(run_dir),
+        path_in_repo=args.path_in_repo,
+        include_latest=args.include_latest,
+        private=args.private,
+        write_readme=False,
+        commit_message=None,
+        token=args.token,
+    )
+
+    try:
+        while True:
+            time.sleep(poll_interval)
+            cur_snap = _checkpoint_snapshot(run_dir, watched_files)
+            if not cur_snap or cur_snap == last_snap:
+                continue
+            if settle_seconds > 0:
+                time.sleep(settle_seconds)
+                settled_snap = _checkpoint_snapshot(run_dir, watched_files)
+                if settled_snap != cur_snap:
+                    continue
+            print(
+                f"[{time.strftime('%H:%M:%S')}] Checkpoint updated; pushing to HF...",
+                flush=True,
+            )
+            try:
+                cmd_push_ckpt(push_args)
+            except Exception as exc:
+                print(
+                    f"[{time.strftime('%H:%M:%S')}] HF upload failed ({exc}); will retry.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                continue
+            last_snap = cur_snap
+    except KeyboardInterrupt:
+        print(f"[{time.strftime('%H:%M:%S')}] Stopped watching {run_dir}.", flush=True)
+        return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -445,8 +525,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_pull_ckpt.add_argument("--include-latest", action="store_true")
     p_pull_ckpt.add_argument("--revision", default=None)
     p_pull_ckpt.add_argument("--force", action="store_true")
+    p_pull_ckpt.add_argument(
+        "--allow-missing",
+        action="store_true",
+        help="Return exit code 0 if no remote checkpoint exists yet (fresh run).",
+    )
     p_pull_ckpt.add_argument("--token", default=None)
     p_pull_ckpt.set_defaults(func=cmd_pull_ckpt)
+
+    p_watch_ckpt = sub.add_parser(
+        "watch-ckpt",
+        help="Watch a local run dir and push updated checkpoints directly to a HF model repo.",
+    )
+    p_watch_ckpt.add_argument("--repo", default=DEFAULT_MODEL_REPO)
+    p_watch_ckpt.add_argument("--run-dir", default=DEFAULT_RUN_DIR)
+    p_watch_ckpt.add_argument("--path-in-repo", default=DEFAULT_CKPT_SUBPATH)
+    p_watch_ckpt.add_argument("--include-latest", action="store_true")
+    p_watch_ckpt.add_argument("--private", action="store_true")
+    p_watch_ckpt.add_argument("--poll-interval", type=float, default=30.0)
+    p_watch_ckpt.add_argument("--settle-seconds", type=float, default=3.0)
+    p_watch_ckpt.add_argument("--token", default=None)
+    p_watch_ckpt.set_defaults(func=cmd_watch_ckpt)
 
     return parser
 

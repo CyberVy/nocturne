@@ -865,6 +865,7 @@ def _build_remote_pipeline_script(args: argparse.Namespace, remote_dir: str) -> 
                 "--path-in-repo",
                 args.hf_ckpt_subpath,
                 "--include-latest",
+                "--allow-missing",
             ]
         )
         lines.extend(
@@ -983,6 +984,31 @@ def _build_remote_pipeline_script(args: argparse.Namespace, remote_dir: str) -> 
         log_path = shlex.quote(f"{run_rel}/train.log")
         cmd_record = shlex.quote(f"{run_rel}/launch_cmd.txt")
         lines.append(f"mkdir -p {shlex.quote(run_rel)}")
+        if args.hf_watch and args.hf_model_repo:
+            watch_log_path = shlex.quote(f"{run_rel}/hf_watch.log")
+            watch_cmd = " ".join(
+                shlex.quote(tok)
+                for tok in [
+                    "python3",
+                    "-u",
+                    "scripts/hf_sync.py",
+                    "watch-ckpt",
+                    "--repo",
+                    args.hf_model_repo,
+                    "--run-dir",
+                    run_rel,
+                    "--path-in-repo",
+                    args.hf_ckpt_subpath,
+                    "--include-latest",
+                ]
+            )
+            lines.extend(
+                [
+                    f"{watch_cmd} >> {watch_log_path} 2>&1 &",
+                    "HF_WATCH_PID=$!",
+                    'trap \'kill "$HF_WATCH_PID" 2>/dev/null || true\' EXIT',
+                ]
+            )
         if args.gpus is None:
             lines.extend(
                 [
@@ -1009,6 +1035,14 @@ def _build_remote_pipeline_script(args: argparse.Namespace, remote_dir: str) -> 
                     f"printf '%s\\n' {shlex.quote(full_train_cmd)} > {cmd_record}",
                     f'echo "[train] Launching: {full_train_cmd}"',
                     f"{full_train_cmd} 2>&1 | tee -a {log_path}",
+                ]
+            )
+
+        if args.hf_watch and args.hf_model_repo:
+            lines.extend(
+                [
+                    'kill "$HF_WATCH_PID" 2>/dev/null || true',
+                    'wait "$HF_WATCH_PID" 2>/dev/null || true',
                 ]
             )
 
@@ -1051,7 +1085,7 @@ def cmd_launch(args: argparse.Namespace) -> int:
         cmd_sync(argparse.Namespace(remote_dir=remote_dir, skip_deps=False))
     if args.hf_data_repo or args.hf_model_repo:
         _ensure_remote_hf_pkg(rexec_bin)
-    if args.hf_push_after and args.hf_model_repo:
+    if (args.hf_push_after or args.hf_watch) and args.hf_model_repo:
         _ensure_remote_hf_auth(rexec_bin)
 
     remote_script = f"{remote_dir}/run_pipeline.sh"
@@ -1068,10 +1102,14 @@ def cmd_launch(args: argparse.Namespace) -> int:
     print(out, flush=True)
     print("\n--- Quick Commands ---")
     print("  Live logs : rexec task logs -f <task_id>")
-    print(
-        f"  Backup    : python3 scripts/remote_sync.py --run-dir {args.run_dir} "
-        "--include-latest --watch --on-ckpt-change --task-id <task_id>"
-    )
+    if args.hf_watch and args.hf_model_repo:
+        remote_watch_log = f"{remote_dir}/{args.run_dir.strip('/')}/hf_watch.log"
+        print(f"  HF watch  : rexec exec -- tail -n 30 {remote_watch_log}")
+    else:
+        print(
+            f"  Backup    : python3 scripts/remote_sync.py --run-dir {args.run_dir} "
+            "--include-latest --watch --on-ckpt-change --task-id <task_id>"
+        )
     if args.prepare:
         print(f"  Save data : python3 scripts/remote_run.py pull-tokens --token-dir {args.token_dir}")
     return 0
@@ -1354,6 +1392,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--hf-push-after",
         action="store_true",
         help="With --hf-model-repo, upload checkpoints/logs back to HF when training exits.",
+    )
+    p_launch.add_argument(
+        "--hf-watch",
+        action="store_true",
+        help=(
+            "With --hf-model-repo, watch --run-dir on the remote host and push updated "
+            "checkpoints directly to HF during training."
+        ),
     )
     p_launch.add_argument("--extra-train-args", default="")
     p_launch.add_argument("--no-sync", action="store_true")
