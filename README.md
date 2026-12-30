@@ -38,10 +38,12 @@ Pre-Norm decoder-only Transformer with RoPE, RMSNorm, SwiGLU, PyTorch SDPA, tied
 | Checkpoint (`eramth/nocturne`) | Stage | Context | `rope_theta` | Steps (Tokens) | Hardware | Best Val Loss / PPL |
 | --- | --- | ---: | ---: | --- | --- | --- |
 | `large-s1-ctx2048` | Stage 1 pretrain | 2048 | 10000 | 15,000 (~1.97B) | 2x Tesla T4 DDP | `1.8422` / `6.31` (step 15,000, 1.54M val tok) |
-| **`large-s2-ctx4096`** | Stage 2 long-context (from S1) | **4096** | **50000** | 4,000 (~524M) | 1x Tesla T4 | **`1.8346` / `6.26`** (step 3,800, 593k val tok) |
+| `large-s2-ctx4096` | Stage 2 long-context (from S1) | 4096 | 50000 | 4,000 (~524M) | 1x Tesla T4 | `1.8346` / `6.26` (step 3,800, 593k val tok) |
+| **`large-s3-ctx8192`** | Stage 3 long-context (from S2) | **8192** | **200000** | 4,000 (~438M real tok) | 1x Tesla T4 | **`1.7959` / `6.03`** (step 4,000, 655k val tok) |
 
 - **Stage 1 (`large-s1-ctx2048`) Eval Suite (12 samples, step 15k)**: `0%` repetition collapse, `0%` silence loops, mean pitch-class entropy `3.07`, mean polyphony `3.88`, mean pitch range `53.7` semitones.
-- **Stage 2 (`large-s2-ctx4096`, recommended)**: Warm-started from `large-s1-ctx2048/best_inference.pt` with `piece_sampling=balanced`, `batch=4x8`, `lr=1e-4 -> 1e-5`, `warmup=300`, `grad_ckpt=False` (~6.9 GB VRAM via PyTorch SDPA). Final `step=4000` validation: `1.8353` / `6.27`; best weights locked at `step=3800` (`1.8346` / `6.26`).
+- **Stage 2 (`large-s2-ctx4096`)**: Warm-started from `large-s1-ctx2048/best_inference.pt` with `piece_sampling=balanced`, `batch=4x8`, `lr=1e-4 -> 1e-5`, `warmup=300`, `grad_ckpt=False` (~6.9 GB VRAM via PyTorch SDPA). Final `step=4000` validation: `1.8353` / `6.27`; best weights locked at `step=3800` (`1.8346` / `6.26`).
+- **Stage 3 (`large-s3-ctx8192`, recommended)**: Warm-started from `large-s2-ctx4096/best_inference.pt` using Dynamic Length Bucketing (`--length-buckets 2048:4,4096:2,8192:1`, `grad_accum=16`, exact valid-token-normalized gradient accumulation), `piece_sampling=balanced`, `lr=1e-4 -> 1e-5`, `warmup=200`, `--gradient-checkpointing` (~1.5–1.6 GB peak VRAM on 1x Tesla T4, ~8,650 tok/s, ~14.1h). Best weights locked at final `step=4000` (`1.7959` / `6.03`).
 
 ## Installation
 
@@ -59,39 +61,39 @@ Optional system tools for audio rendering (`scripts/render.py`): `fluidsynth` an
 
 ### 1. Download Pretrained Weights
 
-Pull the recommended Stage 2 (`ctx=4096`) checkpoint (use `--path-in-repo large-s1-ctx2048` for Stage 1):
+Pull the recommended Stage 3 (`ctx=8192`) checkpoint (use `--path-in-repo large-s2-ctx4096` or `large-s1-ctx2048` for earlier stages):
 
 ```bash
 python3 scripts/hf_sync.py pull-ckpt \
   --repo eramth/nocturne \
-  --path-in-repo large-s2-ctx4096 \
-  --run-dir checkpoints/large_s2_ctx4096
+  --path-in-repo large-s3-ctx8192 \
+  --run-dir checkpoints/large_s3_ctx8192
 ```
 
 Pass `--include-latest` if you also want the full optimizer/resume checkpoint (`latest.pt`).
 
 ### 2. Generate Piano MIDI
 
-Native `ctx=4096` composer-conditioned generation with DRY anti-loop sampling:
+Native `ctx=8192` composer-conditioned generation with DRY anti-loop sampling:
 
 ```bash
 python3 scripts/generate.py \
-  --checkpoint checkpoints/large_s2_ctx4096/best_inference.pt \
+  --checkpoint checkpoints/large_s3_ctx8192/best_inference.pt \
   --style chopin \
   --length long \
-  --max-new-tokens 4090 \
+  --max-new-tokens 8186 \
   --temperature 0.95 \
   --top-p 0.95 \
   --dry-multiplier 0.8 \
-  --dry-penalty-last-n 4096 \
+  --dry-penalty-last-n 8192 \
   --max-consecutive-time-shifts 4 \
   --output outputs/chopin_sample.mid
 ```
 
 Useful sampling flags:
 - `--style <name>`: `uncond` or any of the 80 supported composers (e.g. `bach`, `beethoven`, `chopin`, `debussy`, `kapustin`, `liszt`, `rachmaninoff`, `ravel`, `prokofiev`, `shostakovich`, `yoshimatsu`).
-- `--prompt-midi seed.mid`: continue from a seed MIDI motif or bare melody (optionally trim with `--prompt-max-tokens`).
-- `--dry-multiplier 0.8`: enable sequence-level DRY anti-loop sampling (`--dry-base`, `--dry-allowed-length`, `--dry-penalty-last-n`; use `0.6` for softer lyrical pieces or `0.8` for full `4096` rhythmic pieces).
+- `--prompt-midi seed.mid`: continue from a seed MIDI motif or bare melody (optionally trim with `--prompt-max-tokens`; see `prompts/` for curated held-out motifs).
+- `--dry-multiplier 0.8`: enable sequence-level DRY anti-loop sampling (`--dry-base`, `--dry-allowed-length`, `--dry-penalty-last-n`; use `0.6` for softer lyrical pieces or `0.8` for full `8192` rhythmic pieces).
 - `--cfg-scale 1.3 --cfg-max-tokens 256`: enable prefix-decaying Classifier-Free Guidance for stronger initial composer steering.
 - `--target-duration-sec 180`: stop once elapsed musical time reaches the target duration.
 - `--num-samples 4 --seed 42`: generate multiple reproducible samples.
@@ -173,6 +175,25 @@ python3 scripts/train.py \
   --lr 1e-4 --min-lr 1e-5 --warmup-steps 300
 ```
 
+Stage 3 long-context extension (`ctx=4096 -> 8192` with Dynamic Length Bucketing, fits in ~1.5–1.6 GB VRAM on a single Tesla T4 with `--gradient-checkpointing`):
+
+```bash
+python3 scripts/train.py \
+  --token-dir data/tokens_v3_multi \
+  --output-dir checkpoints/large_s3_ctx8192 \
+  --init-from checkpoints/large_s2_ctx4096/best_inference.pt \
+  --auto-resume \
+  --preset large \
+  --context-length 8192 --rope-theta 200000 \
+  --gradient-checkpointing \
+  --piece-sampling balanced \
+  --random-crop --bos-sample-prob 0.15 --eos-sample-prob 0.15 \
+  --length-buckets 2048:4,4096:2,8192:1 --grad-accum-steps 16 \
+  --max-steps 4000 --lr 1e-4 --min-lr 1e-5 --warmup-steps 200 \
+  --eval-interval 200 --eval-max-batches 100 \
+  --save-interval 100 --log-interval 20
+```
+
 Resume or warm-start:
 - `--resume checkpoints/.../latest.pt` (or `--auto-resume`): exact state resume (model, optimizer, scaler, step).
 - `--init-from checkpoints/.../best_inference.pt`: load weights only with fresh optimizer and step 0 (for stage transitions and context extension).
@@ -183,10 +204,10 @@ Run the 12-sample generation + symbolic quality metrics suite:
 
 ```bash
 python3 scripts/eval_suite.py \
-  --checkpoint checkpoints/large_s2_ctx4096/best_inference.pt \
-  --output-dir outputs/eval_s2_ctx4096 \
-  --max-new-tokens 4090 \
-  --dry-multiplier 0.8 --dry-penalty-last-n 4096 \
+  --checkpoint checkpoints/large_s3_ctx8192/best_inference.pt \
+  --output-dir outputs/eval_s3_ctx8192 \
+  --max-new-tokens 8186 \
+  --dry-multiplier 0.8 --dry-penalty-last-n 8192 \
   --render-mp3
 ```
 
@@ -194,13 +215,13 @@ Build preference pairs and run pure-PyTorch DPO fine-tuning:
 
 ```bash
 python3 scripts/build_dpo_pairs.py \
-  --checkpoint checkpoints/large_s2_ctx4096/best_inference.pt \
+  --checkpoint checkpoints/large_s3_ctx8192/best_inference.pt \
   --output data/dpo_pairs/pairs.pt
 
 python3 scripts/train_dpo.py \
-  --init-from checkpoints/large_s2_ctx4096/best_inference.pt \
+  --init-from checkpoints/large_s3_ctx8192/best_inference.pt \
   --pairs data/dpo_pairs/pairs.pt \
-  --output-dir checkpoints/large_s3_dpo
+  --output-dir checkpoints/large_s4_dpo
 ```
 
 ## Remote GPU Workflow (`rexec`)
@@ -292,6 +313,7 @@ Override the remote workspace directory via `--remote-dir` or `NOCTURNE_REMOTE_D
 
 - `nocturne/`: Core package (`tokenizer.py`, `model.py`, `train.py`, `generate.py`, `dpo.py`, `metrics.py`, `render.py`, `data/`).
 - `scripts/`: CLI entry points for corpus download/prep, training, generation, rendering, evaluation, DPO, HF Hub sync, and `rexec` orchestration.
+- `prompts/`: Curated held-out `.mid` opening motifs for cross-checkpoint evaluation.
 - `e2e/`: CPU-runnable end-to-end tests (`pytest`).
 
 ## Tests
