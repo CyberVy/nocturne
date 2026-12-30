@@ -13,7 +13,7 @@ ready for MIDI decoding.
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -30,6 +30,426 @@ from nocturne.tokenizer import (
 )
 
 _DRY_MAX_PENALTY = 1e6
+_VALID_STYLE_BLENDS = ("poe", "moe")
+_VALID_STYLE_INTERPS = ("cosine", "linear", "step")
+_VALID_STYLE_PRESETS = ("constant", "arch", "fade", "cycle")
+_DEFAULT_MORPH_MIN_WEIGHT = 0.10
+_DEFAULT_MORPH_MAX_WEIGHT = 0.90
+
+
+@dataclass(frozen=True)
+class StyleKeyframe:
+    """Normalized non-negative style weight vector at a musical timestamp (seconds)."""
+
+    time_sec: float
+    weights: tuple[float, ...]
+
+
+@dataclass(frozen=True)
+class StyleSchedule:
+    """Multi-composer static blend or time-varying style morphing schedule.
+
+    Supports 1..K canonical styles blended via ``poe`` (log-probability geometric
+    mean) or ``moe`` (probability arithmetic mean), interpolated over real musical
+    seconds using ``cosine`` (default), ``linear``, or ``step`` curves, or driven
+    by an optional Python callback ``weight_fn(elapsed_sec) -> Mapping[str, float]``.
+    """
+
+    styles: tuple[str, ...]
+    token_ids: tuple[int, ...]
+    keyframes: tuple[StyleKeyframe, ...]
+    interpolation: str = "cosine"
+    blend_mode: str = "poe"
+    weight_fn: Callable[[float], Mapping[str, float]] | None = None
+
+    def __post_init__(self) -> None:
+        if not self.styles or len(self.styles) != len(self.token_ids):
+            raise ValueError("StyleSchedule requires non-empty matching styles and token_ids")
+        if self.interpolation not in _VALID_STYLE_INTERPS:
+            raise ValueError(
+                f"interpolation must be one of {_VALID_STYLE_INTERPS}, got {self.interpolation!r}"
+            )
+        if self.blend_mode not in _VALID_STYLE_BLENDS:
+            raise ValueError(
+                f"blend_mode must be one of {_VALID_STYLE_BLENDS}, got {self.blend_mode!r}"
+            )
+        if not self.keyframes:
+            raise ValueError("StyleSchedule requires at least one keyframe")
+        prev_t: float | None = None
+        for kf in self.keyframes:
+            if not math.isfinite(kf.time_sec) or kf.time_sec < 0.0:
+                raise ValueError(f"Keyframe time_sec must be finite and >= 0, got {kf.time_sec}")
+            if prev_t is not None and kf.time_sec <= prev_t:
+                raise ValueError(
+                    f"Keyframe timestamps must be strictly increasing ({prev_t}s -> {kf.time_sec}s)"
+                )
+            if len(kf.weights) != len(self.styles):
+                raise ValueError(
+                    f"Keyframe at {kf.time_sec}s has {len(kf.weights)} weights, "
+                    f"expected {len(self.styles)}"
+                )
+            if any(not math.isfinite(w) or w < 0.0 for w in kf.weights):
+                raise ValueError(
+                    f"Style weights must be finite and non-negative, got {kf.weights}"
+                )
+            if sum(kf.weights) <= 0.0:
+                raise ValueError(f"Keyframe at {kf.time_sec}s must have positive total weight")
+            prev_t = kf.time_sec
+
+    @property
+    def is_single_style(self) -> bool:
+        return len(self.styles) == 1 and self.weight_fn is None
+
+    @property
+    def is_dynamic(self) -> bool:
+        return len(self.keyframes) > 1 or self.weight_fn is not None
+
+    def weights_at(
+        self,
+        elapsed_sec: float,
+        tokenizer: PianoTokenizer | None = None,
+    ) -> tuple[float, ...]:
+        """Return normalized non-negative style weights at ``elapsed_sec``."""
+        if self.weight_fn is not None:
+            raw = self.weight_fn(elapsed_sec)
+            if not isinstance(raw, Mapping) or not raw:
+                raise ValueError("style weight_fn must return a non-empty mapping of style->weight")
+            vec = [0.0] * len(self.styles)
+            style_to_idx = {name: idx for idx, name in enumerate(self.styles)}
+            for raw_name, raw_weight in raw.items():
+                w = float(raw_weight)
+                if not math.isfinite(w) or w < 0.0:
+                    raise ValueError(
+                        f"weight_fn returned invalid weight {raw_weight!r} for {raw_name!r}"
+                    )
+                if raw_name in style_to_idx:
+                    idx = style_to_idx[raw_name]
+                elif tokenizer is not None:
+                    canon = tokenizer.composer_to_style_name(raw_name)
+                    if canon not in style_to_idx:
+                        raise ValueError(
+                            f"weight_fn returned style {raw_name!r} ({canon}) not in "
+                            f"schedule styles {self.styles}"
+                        )
+                    idx = style_to_idx[canon]
+                else:
+                    raise ValueError(
+                        f"weight_fn returned unknown style {raw_name!r} not in {self.styles}"
+                    )
+                vec[idx] += w
+            total = sum(vec)
+            if total <= 0.0:
+                raise ValueError(
+                    f"weight_fn returned non-positive total weight at t={elapsed_sec:.2f}s"
+                )
+            return tuple(w / total for w in vec)
+
+        if len(self.keyframes) == 1 or elapsed_sec <= self.keyframes[0].time_sec:
+            return self.keyframes[0].weights
+        if elapsed_sec >= self.keyframes[-1].time_sec:
+            return self.keyframes[-1].weights
+
+        for left, right in zip(self.keyframes, self.keyframes[1:]):
+            if left.time_sec <= elapsed_sec <= right.time_sec:
+                if self.interpolation == "step":
+                    return left.weights
+                span = right.time_sec - left.time_sec
+                u = (elapsed_sec - left.time_sec) / span if span > 0.0 else 1.0
+                if self.interpolation == "linear":
+                    alpha = u
+                else:
+                    alpha = 0.5 * (1.0 - math.cos(math.pi * u))
+                return tuple(
+                    (1.0 - alpha) * a + alpha * b for a, b in zip(left.weights, right.weights)
+                )
+        return self.keyframes[-1].weights
+
+    def describe(self) -> str:
+        """Return a concise human-readable description for CLI logs."""
+        if self.is_single_style:
+            return self.styles[0]
+        short = [
+            s.removeprefix("COMPOSER_") if s.startswith("COMPOSER_") else s for s in self.styles
+        ]
+        if self.weight_fn is not None:
+            return f"{self.blend_mode}[custom_fn({','.join(short)})]"
+        if len(self.keyframes) == 1:
+            parts = [f"{name}:{w:.2f}" for name, w in zip(short, self.keyframes[0].weights)]
+            return f"{self.blend_mode}[{','.join(parts)}]"
+        frames: list[str] = []
+        for kf in self.keyframes:
+            parts = [f"{name}:{w:.2f}" for name, w in zip(short, kf.weights) if w > 0.0]
+            frames.append(f"{kf.time_sec:g}s={'+'.join(parts)}")
+        return f"{self.blend_mode}/{self.interpolation}[{' -> '.join(frames)}]"
+
+
+def _parse_seconds_token(raw: str) -> float:
+    text = raw.strip().lower()
+    if text.endswith("s"):
+        text = text[:-1].strip()
+    try:
+        value = float(text)
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid timestamp in style schedule: {raw!r} (expected seconds)"
+        ) from exc
+    if not math.isfinite(value) or value < 0.0:
+        raise ValueError(f"Style schedule timestamp must be finite and >= 0s, got {raw!r}")
+    return value
+
+
+def _resolve_multi_style_name(raw_name: str, tokenizer: PianoTokenizer) -> str:
+    cleaned = raw_name.strip()
+    if not cleaned:
+        raise ValueError("Empty style name in multi-style specification")
+    canon = tokenizer.composer_to_style_name(cleaned)
+    if canon == "STYLE_UNCOND" and cleaned.lower() not in {"uncond", "style_uncond", "none"}:
+        raise ValueError(
+            f"Unknown composer/style {raw_name!r} in multi-style specification "
+            "(use 'uncond' explicitly for STYLE_UNCOND)"
+        )
+    return canon
+
+
+def _parse_style_weight_entries(
+    spec: str,
+    tokenizer: PianoTokenizer,
+) -> list[tuple[str, float]]:
+    entries: list[tuple[str, float]] = []
+    for raw_item in spec.split(","):
+        item = raw_item.strip()
+        if not item:
+            raise ValueError(f"Empty entry in style specification: {spec!r}")
+        if ":" in item:
+            raw_name, raw_weight = item.rsplit(":", 1)
+            try:
+                weight = float(raw_weight.strip())
+            except ValueError as exc:
+                raise ValueError(f"Invalid weight in style entry {item!r}") from exc
+            if not math.isfinite(weight) or weight < 0.0:
+                raise ValueError(
+                    f"Style weights must be finite and non-negative (>= 0), got {item!r}"
+                )
+        else:
+            raw_name, weight = item, 1.0
+        canon = _resolve_multi_style_name(raw_name, tokenizer)
+        entries.append((canon, weight))
+    if not entries:
+        raise ValueError(f"Style specification must contain at least one style: {spec!r}")
+    return entries
+
+
+def _normalize_weights(weights: Sequence[float], context: str) -> tuple[float, ...]:
+    total = float(sum(weights))
+    if not math.isfinite(total) or total <= 0.0:
+        raise ValueError(f"Total style weight must be > 0 for {context}, got {weights}")
+    return tuple(float(w) / total for w in weights)
+
+
+def _parse_style_curve_spec(
+    style_curve: str | None,
+    *,
+    default_duration_sec: float | None,
+) -> tuple[str, float | None, str]:
+    """Parse ``--style-curve`` into ``(preset, duration_sec, interpolation)``."""
+    if style_curve is None or not style_curve.strip():
+        return "constant", None, "cosine"
+    parts = [part.strip().lower() for part in style_curve.split(":") if part.strip()]
+    if not parts:
+        return "constant", None, "cosine"
+    head = parts[0]
+    if head in _VALID_STYLE_INTERPS:
+        if len(parts) > 1:
+            raise ValueError(f"Unexpected extra segments in --style-curve {style_curve!r}")
+        return "constant", None, head
+    if head not in _VALID_STYLE_PRESETS:
+        raise ValueError(
+            f"Unknown --style-curve preset {head!r}; expected one of "
+            f"{_VALID_STYLE_PRESETS + _VALID_STYLE_INTERPS}"
+        )
+    if head == "constant":
+        if len(parts) > 1:
+            raise ValueError(f"'constant' curve does not accept parameters: {style_curve!r}")
+        return "constant", None, "cosine"
+
+    duration_sec: float | None = None
+    interp = "cosine"
+    for extra in parts[1:]:
+        if extra in _VALID_STYLE_INTERPS:
+            interp = extra
+        else:
+            if duration_sec is not None:
+                raise ValueError(f"Duplicate duration in --style-curve {style_curve!r}")
+            duration_sec = _parse_seconds_token(extra)
+    if duration_sec is None:
+        if default_duration_sec is not None:
+            duration_sec = default_duration_sec
+        else:
+            duration_sec = 240.0 if head == "cycle" else 180.0
+    if duration_sec <= 0.0:
+        raise ValueError(f"Style curve duration must be > 0s, got {duration_sec}")
+    return head, duration_sec, interp
+
+
+def parse_style_schedule(
+    style: str,
+    tokenizer: PianoTokenizer,
+    *,
+    style_curve: str | None = None,
+    style_blend: str = "poe",
+    target_duration_sec: float | None = None,
+) -> StyleSchedule:
+    """Parse ``--style``, ``--style-curve``, and ``--style-blend`` into a ``StyleSchedule``.
+
+    Supported ``style`` syntax:
+      - Single style: ``"chopin"`` (unknown names map to ``STYLE_UNCOND`` as before)
+      - Static multi-style: ``"ravel:0.5,chopin:0.5"`` or ``"ravel,chopin,debussy"``
+      - Custom keyframes (real seconds):
+        ``"0s=chopin:0.9,debussy:0.1; 90s=chopin:0.1,debussy:0.9; 180s=chopin:0.9,debussy:0.1"``
+    """
+    if style_blend not in _VALID_STYLE_BLENDS:
+        raise ValueError(
+            f"style_blend must be one of {_VALID_STYLE_BLENDS}, got {style_blend!r}"
+        )
+
+    raw = style.strip()
+    is_keyframe_spec = "=" in raw or ";" in raw
+    is_multi_spec = "," in raw or ":" in raw
+
+    if not is_keyframe_spec and not is_multi_spec:
+        preset, _, interp = _parse_style_curve_spec(
+            style_curve, default_duration_sec=target_duration_sec
+        )
+        if preset != "constant":
+            raise ValueError(
+                f"--style-curve {preset!r} requires at least 2 styles in --style, got {style!r}"
+            )
+        canon = tokenizer.composer_to_style_name(raw)
+        return StyleSchedule(
+            styles=(canon,),
+            token_ids=(tokenizer.style_to_token(canon),),
+            keyframes=(StyleKeyframe(time_sec=0.0, weights=(1.0,)),),
+            interpolation=interp,
+            blend_mode=style_blend,
+        )
+
+    if is_keyframe_spec:
+        preset, _, interp = _parse_style_curve_spec(
+            style_curve, default_duration_sec=target_duration_sec
+        )
+        if preset != "constant":
+            raise ValueError(
+                f"Cannot combine preset --style-curve {style_curve!r} with explicit keyframes "
+                "(pass only an interpolation name like 'cosine', 'linear', or 'step')"
+            )
+        raw_frames = [chunk.strip() for chunk in raw.split(";") if chunk.strip()]
+        if not raw_frames:
+            raise ValueError(f"Empty keyframe style specification: {style!r}")
+        parsed_frames: list[tuple[float, list[tuple[str, float]]]] = []
+        style_order: list[str] = []
+        seen: set[str] = set()
+        for frame in raw_frames:
+            if "=" not in frame:
+                raise ValueError(
+                    f"Keyframe {frame!r} must have format '<sec>s=<style[:weight],...>'"
+                )
+            raw_time, raw_mix = frame.split("=", 1)
+            time_sec = _parse_seconds_token(raw_time)
+            entries = _parse_style_weight_entries(raw_mix, tokenizer)
+            for canon, _ in entries:
+                if canon not in seen:
+                    seen.add(canon)
+                    style_order.append(canon)
+            parsed_frames.append((time_sec, entries))
+
+        style_to_idx = {name: idx for idx, name in enumerate(style_order)}
+        keyframes: list[StyleKeyframe] = []
+        for time_sec, entries in parsed_frames:
+            vec = [0.0] * len(style_order)
+            for canon, w in entries:
+                vec[style_to_idx[canon]] += w
+            keyframes.append(
+                StyleKeyframe(
+                    time_sec=time_sec,
+                    weights=_normalize_weights(vec, f"keyframe at {time_sec:g}s"),
+                )
+            )
+        return StyleSchedule(
+            styles=tuple(style_order),
+            token_ids=tuple(tokenizer.style_to_token(s) for s in style_order),
+            keyframes=tuple(keyframes),
+            interpolation=interp,
+            blend_mode=style_blend,
+        )
+
+    # Static multi-style list (optionally paired with a preset --style-curve).
+    entries = _parse_style_weight_entries(raw, tokenizer)
+    style_order = []
+    agg_weights: dict[str, float] = {}
+    for canon, w in entries:
+        if canon not in agg_weights:
+            style_order.append(canon)
+            agg_weights[canon] = 0.0
+        agg_weights[canon] += w
+
+    preset, duration_sec, interp = _parse_style_curve_spec(
+        style_curve, default_duration_sec=target_duration_sec
+    )
+    k = len(style_order)
+    token_ids = tuple(tokenizer.style_to_token(s) for s in style_order)
+
+    if preset == "constant":
+        norm_w = _normalize_weights([agg_weights[s] for s in style_order], f"style={style!r}")
+        return StyleSchedule(
+            styles=tuple(style_order),
+            token_ids=token_ids,
+            keyframes=(StyleKeyframe(time_sec=0.0, weights=norm_w),),
+            interpolation=interp,
+            blend_mode=style_blend,
+        )
+
+    assert duration_sec is not None
+    lo, hi = _DEFAULT_MORPH_MIN_WEIGHT, _DEFAULT_MORPH_MAX_WEIGHT
+    if preset in ("arch", "fade"):
+        if k != 2:
+            raise ValueError(
+                f"--style-curve {preset!r} requires exactly 2 distinct styles, "
+                f"got {k} ({style_order})"
+            )
+        if preset == "fade":
+            preset_frames = (
+                StyleKeyframe(time_sec=0.0, weights=(hi, lo)),
+                StyleKeyframe(time_sec=duration_sec, weights=(lo, hi)),
+            )
+        else:
+            preset_frames = (
+                StyleKeyframe(time_sec=0.0, weights=(hi, lo)),
+                StyleKeyframe(time_sec=duration_sec * 0.5, weights=(lo, hi)),
+                StyleKeyframe(time_sec=duration_sec, weights=(hi, lo)),
+            )
+    else:  # preset == "cycle"
+        if k < 2:
+            raise ValueError(
+                f"--style-curve 'cycle' requires at least 2 distinct styles, "
+                f"got {k} ({style_order})"
+            )
+        other_w = lo / float(k - 1)
+        preset_frames_list: list[StyleKeyframe] = []
+        for idx in range(k + 1):
+            active = idx % k
+            vec = tuple(hi if s_idx == active else other_w for s_idx in range(k))
+            preset_frames_list.append(
+                StyleKeyframe(time_sec=duration_sec * (idx / float(k)), weights=vec)
+            )
+        preset_frames = tuple(preset_frames_list)
+
+    return StyleSchedule(
+        styles=tuple(style_order),
+        token_ids=token_ids,
+        keyframes=preset_frames,
+        interpolation=interp,
+        blend_mode=style_blend,
+    )
 
 
 @dataclass(frozen=True)
@@ -49,6 +469,8 @@ class GenerationConfig:
     dry_penalty_last_n: int = 2048
     max_consecutive_time_shifts: int | None = None
     style: str = "uncond"
+    style_curve: str | None = None
+    style_blend: str = "poe"
     length: str | None = None
     target_duration_sec: float | None = None
     cfg_scale: float = 1.0
@@ -103,6 +525,10 @@ class GenerationConfig:
         if self.cfg_max_tokens is not None and self.cfg_max_tokens < 1:
             raise ValueError(
                 f"cfg_max_tokens must be >= 1 when set, got {self.cfg_max_tokens}"
+            )
+        if self.style_blend not in _VALID_STYLE_BLENDS:
+            raise ValueError(
+                f"style_blend must be one of {_VALID_STYLE_BLENDS}, got {self.style_blend!r}"
             )
         if self.eos_token_id < 0:
             raise ValueError(f"eos_token_id must be >= 0, got {self.eos_token_id}")
@@ -500,11 +926,35 @@ def _build_context_window(
     return torch.cat([sequences[:, :prefix_len], sequences[:, tail_start:]], dim=1)
 
 
-def _build_cfg_batch(cond_window: torch.Tensor, style_uncond_id: int) -> torch.Tensor:
-    """Stack conditional and unconditional context windows `[cond; uncond]` along the batch dim."""
-    uncond_window = cond_window.clone()
-    uncond_window[:, 0] = style_uncond_id
-    return torch.cat([cond_window, uncond_window], dim=0)
+def _build_branch_batch(
+    base_window: torch.Tensor,
+    branch_style_ids: Sequence[int],
+) -> torch.Tensor:
+    """Stack one context window per style branch along dim 0: ``(K * B, T)``."""
+    if len(branch_style_ids) == 1:
+        return base_window
+    branches: list[torch.Tensor] = [base_window]
+    for style_id in branch_style_ids[1:]:
+        branch = base_window.clone()
+        branch[:, 0] = style_id
+        branches.append(branch)
+    return torch.cat(branches, dim=0)
+
+
+def _blend_style_logits(
+    style_logits: torch.Tensor,
+    weights: torch.Tensor,
+    blend_mode: str,
+) -> torch.Tensor:
+    """Combine ``(K, B, V)`` per-style logits with ``(K, B, 1)`` weights via PoE or MoE."""
+    if style_logits.size(0) == 1:
+        return style_logits[0]
+    if blend_mode == "poe":
+        log_probs = F.log_softmax(style_logits, dim=-1)
+        return (weights * log_probs).sum(dim=0)
+    probs = F.softmax(style_logits, dim=-1)
+    mixed_probs = (weights * probs).sum(dim=0).clamp_min(1e-12)
+    return torch.log(mixed_probs)
 
 
 def _prepare_prompt_batch(
@@ -615,17 +1065,19 @@ def generate_tokens(
     num_samples: int = 1,
     device: str | torch.device | None = None,
     tokenizer: PianoTokenizer | None = None,
+    style_schedule: StyleSchedule | None = None,
 ) -> list[list[int]]:
     """Generate one or more v3 MIDI token sequences autoregressively.
 
     Prefixes every sequence with ``[STYLE, (LENGTH,) BOS, ...]``, supports
-    batched Classifier-Free Guidance (swapping only column 0 ``STYLE`` to
-    ``STYLE_UNCOND`` while preserving ``LENGTH_*``), uses incremental KV
-    caching with prefix-preserving sliding-window resets past ``max_seq_len``,
-    applies CTRL repetition penalty, dual-stream DRY anti-loop penalty, and
-    consecutive time-shift capping, masks PAD/BOS/STYLE/LENGTH control tokens
-    mid-stream, and stops early once every sequence emits ``EOS`` or reaches
-    ``target_duration_sec``.
+    single-style conditioning, multi-composer static blending (PoE / MoE),
+    time-varying style morphing schedules over real musical seconds, and
+    batched Classifier-Free Guidance (appending a ``STYLE_UNCOND`` branch while
+    preserving ``LENGTH_*``), uses incremental KV caching with prefix-preserving
+    sliding-window resets past ``max_seq_len``, applies CTRL repetition penalty,
+    dual-stream DRY anti-loop penalty, and consecutive time-shift capping, masks
+    PAD/BOS/STYLE/LENGTH control tokens mid-stream, and stops early once every
+    sequence emits ``EOS`` or reaches ``target_duration_sec``.
     """
     cfg = config or GenerationConfig()
     active_tokenizer = tokenizer if tokenizer is not None else PianoTokenizer()
@@ -653,9 +1105,23 @@ def generate_tokens(
             "cannot use length conditioning"
         )
 
-    style_token_id = active_tokenizer.style_to_token(cfg.style)
+    schedule = (
+        style_schedule
+        if style_schedule is not None
+        else parse_style_schedule(
+            cfg.style,
+            active_tokenizer,
+            style_curve=cfg.style_curve,
+            style_blend=cfg.style_blend,
+            target_duration_sec=cfg.target_duration_sec,
+        )
+    )
+    style_token_ids = schedule.token_ids
+    num_style_branches = len(style_token_ids)
     style_uncond_id = active_tokenizer.style_uncond_id
-    use_cfg = cfg.cfg_scale > 1.0 and style_token_id != style_uncond_id
+    use_cfg = cfg.cfg_scale > 1.0 and not (
+        num_style_branches == 1 and style_token_ids[0] == style_uncond_id
+    )
 
     length_token_id: int | None = None
     if has_lengths:
@@ -672,7 +1138,7 @@ def generate_tokens(
     resolved_device = next(model.parameters()).device if device is None else resolve_device(device)
     sequences = _prepare_prompt_batch(
         prompt_tokens,
-        style_token_id=style_token_id,
+        style_token_id=style_token_ids[0],
         length_token_id=length_token_id,
         tokenizer=active_tokenizer,
         num_samples=num_samples,
@@ -682,9 +1148,8 @@ def generate_tokens(
 
     ts_start = active_tokenizer.time_shift_offset
     ts_end = active_tokenizer.pedal_off_id
-    needs_ts_tracking = (
-        cfg.max_consecutive_time_shifts is not None or cfg.target_duration_sec is not None
-    )
+    needs_elapsed_ms = cfg.target_duration_sec is not None or schedule.is_dynamic
+    needs_ts_tracking = cfg.max_consecutive_time_shifts is not None or needs_elapsed_ms
     if needs_ts_tracking and ts_end > vocab_size:
         raise ValueError(
             f"Time-shift token range [{ts_start}, {ts_end}) exceeds "
@@ -696,14 +1161,10 @@ def generate_tokens(
         else None
     )
     ts_bins_ms: torch.Tensor | None = (
-        _time_shift_bins_tensor(active_tokenizer, resolved_device)
-        if cfg.target_duration_sec is not None
-        else None
+        _time_shift_bins_tensor(active_tokenizer, resolved_device) if needs_elapsed_ms else None
     )
     elapsed_ms: torch.Tensor | None = (
-        _compute_elapsed_ms(sequences, active_tokenizer, ts_bins_ms)
-        if cfg.target_duration_sec is not None
-        else None
+        _compute_elapsed_ms(sequences, active_tokenizer, ts_bins_ms) if needs_elapsed_ms else None
     )
     target_duration_ms = (
         cfg.target_duration_sec * 1000.0 if cfg.target_duration_sec is not None else None
@@ -737,6 +1198,13 @@ def generate_tokens(
     end_lengths = torch.full((batch_size,), -1, dtype=torch.long, device=resolved_device)
 
     active_cfg = use_cfg
+    static_weights_tensor: torch.Tensor | None = (
+        torch.tensor(schedule.keyframes[0].weights, dtype=torch.float32, device=resolved_device)
+        .view(num_style_branches, 1, 1)
+        .expand(num_style_branches, batch_size, 1)
+        if (num_style_branches > 1 and not schedule.is_dynamic)
+        else None
+    )
     kv_cache: KVCache | None = None
     cached_seq_len = 0
 
@@ -747,7 +1215,13 @@ def generate_tokens(
             if active_cfg and cfg.cfg_max_tokens is not None and step >= cfg.cfg_max_tokens:
                 active_cfg = False
                 if kv_cache is not None:
-                    kv_cache = [(k[:batch_size], v[:batch_size]) for k, v in kv_cache]
+                    keep_rows = num_style_branches * batch_size
+                    kv_cache = [(k[:keep_rows], v[:keep_rows]) for k, v in kv_cache]
+
+            branch_style_ids = (
+                (*style_token_ids, style_uncond_id) if active_cfg else style_token_ids
+            )
+            num_branches = len(branch_style_ids)
 
             window_len = prefix_len + (sequences.size(1) - tail_start)
             if window_len > max_seq_len:
@@ -757,35 +1231,57 @@ def generate_tokens(
             if cfg.use_cache:
                 if kv_cache is None:
                     context = _build_context_window(sequences, tail_start, prefix_len)
-                    model_input = (
-                        _build_cfg_batch(context, style_uncond_id) if active_cfg else context
-                    )
+                    model_input = _build_branch_batch(context, branch_style_ids)
                     logits, _, kv_cache = model(model_input, use_cache=True)
                 else:
                     new_tokens = sequences[:, cached_seq_len:]
                     model_input = (
-                        torch.cat([new_tokens, new_tokens], dim=0) if active_cfg else new_tokens
+                        new_tokens.repeat(num_branches, 1) if num_branches > 1 else new_tokens
                     )
                     logits, _, kv_cache = model(model_input, kv_cache=kv_cache, use_cache=True)
                 cached_seq_len = sequences.size(1)
             else:
                 context = _build_context_window(sequences, tail_start, prefix_len)
-                model_input = (
-                    _build_cfg_batch(context, style_uncond_id) if active_cfg else context
-                )
+                model_input = _build_branch_batch(context, branch_style_ids)
                 logits, _ = model(model_input)
 
             last_logits = logits[:, -1, :]
-            if active_cfg:
-                step_cfg_scale = (
-                    1.0 + (cfg.cfg_scale - 1.0) * (1.0 - step / float(cfg.cfg_max_tokens))
-                    if cfg.cfg_max_tokens is not None
-                    else cfg.cfg_scale
-                )
-                cond_logits, uncond_logits = last_logits.float().chunk(2, dim=0)
-                next_logits = uncond_logits + step_cfg_scale * (cond_logits - uncond_logits)
-            else:
+            if num_branches == 1:
                 next_logits = last_logits
+            else:
+                branch_logits = last_logits.float().view(num_branches, batch_size, vocab_size)
+                style_logits = branch_logits[:num_style_branches]
+                if num_style_branches == 1:
+                    blended_logits = style_logits[0]
+                else:
+                    if static_weights_tensor is not None:
+                        step_weights = static_weights_tensor
+                    else:
+                        assert elapsed_ms is not None
+                        per_sample = [
+                            schedule.weights_at(ms / 1000.0, tokenizer=active_tokenizer)
+                            for ms in elapsed_ms.tolist()
+                        ]
+                        step_weights = (
+                            torch.tensor(per_sample, dtype=torch.float32, device=resolved_device)
+                            .transpose(0, 1)
+                            .unsqueeze(-1)
+                        )
+                    blended_logits = _blend_style_logits(
+                        style_logits, step_weights, schedule.blend_mode
+                    )
+                if active_cfg:
+                    step_cfg_scale = (
+                        1.0 + (cfg.cfg_scale - 1.0) * (1.0 - step / float(cfg.cfg_max_tokens))
+                        if cfg.cfg_max_tokens is not None
+                        else cfg.cfg_scale
+                    )
+                    uncond_logits = branch_logits[num_style_branches]
+                    if num_style_branches > 1:
+                        uncond_logits = F.log_softmax(uncond_logits, dim=-1)
+                    next_logits = uncond_logits + step_cfg_scale * (blended_logits - uncond_logits)
+                else:
+                    next_logits = blended_logits
 
             if cfg.repetition_penalty > 1.0:
                 recent = sequences[:, -cfg.repetition_window :]

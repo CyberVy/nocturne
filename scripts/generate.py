@@ -12,6 +12,7 @@ from nocturne.generate import (
     encode_prompt_midi,
     generate_tokens,
     load_checkpoint_for_generation,
+    parse_style_schedule,
     resolve_device,
 )
 
@@ -143,11 +144,33 @@ def main(argv: list[str] | None = None) -> int:
         type=str,
         default="uncond",
         help=(
-            "Composer/style conditioning prefix: 'uncond', any of the 80 canonical "
-            "composers (e.g. 'chopin', 'liszt', 'debussy', 'rachmaninoff', "
-            "'tchaikovsky', 'beethoven', 'bach', 'schubert', 'schumann', 'mozart', "
-            "'scriabin', 'ravel', 'prokofiev', 'saint-saens'), or a full composer "
-            "name / transliteration (unknown names resolve to STYLE_UNCOND; default: uncond)."
+            "Composer/style conditioning specification: a single style (e.g. 'chopin', "
+            "'uncond', or full composer name/transliteration), a static multi-style blend "
+            "(e.g. 'ravel:0.5,chopin:0.5' or 'ravel,chopin,debussy'), or a time-varying "
+            "keyframe curve in real musical seconds (e.g. "
+            "'0s=chopin:0.9,debussy:0.1; 90s=chopin:0.1,debussy:0.9; "
+            "180s=chopin:0.9,debussy:0.1'). Default: uncond."
+        ),
+    )
+    parser.add_argument(
+        "--style-curve",
+        type=str,
+        default=None,
+        help=(
+            "Optional preset morphing curve or interpolation mode for multi-style --style: "
+            "'constant' (default), 'arch[:<sec>s][:<interp>]' (2-style A->B->A'), "
+            "'fade[:<sec>s][:<interp>]' (2-style A->B), 'cycle[:<sec>s][:<interp>]' "
+            "(N-style A->B->...->A), or an interpolation name ('cosine', 'linear', 'step') "
+            "when using custom keyframes."
+        ),
+    )
+    parser.add_argument(
+        "--style-blend",
+        choices=("poe", "moe"),
+        default="poe",
+        help=(
+            "Multi-style logit blending algorithm: 'poe' (log-probability geometric mean, "
+            "default) or 'moe' (probability arithmetic mixture)."
         ),
     )
     parser.add_argument(
@@ -245,6 +268,8 @@ def main(argv: list[str] | None = None) -> int:
         dry_penalty_last_n=args.dry_penalty_last_n,
         max_consecutive_time_shifts=args.max_consecutive_time_shifts,
         style=args.style,
+        style_curve=args.style_curve,
+        style_blend=args.style_blend,
         length=args.length,
         target_duration_sec=args.target_duration_sec,
         cfg_scale=args.cfg_scale,
@@ -257,7 +282,14 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     output_paths = resolve_output_paths(args.output, args.num_samples)
-    resolved_style = tokenizer.composer_to_style_name(config.style)
+    style_schedule = parse_style_schedule(
+        config.style,
+        tokenizer,
+        style_curve=config.style_curve,
+        style_blend=config.style_blend,
+        target_duration_sec=config.target_duration_sec,
+    )
+    resolved_style = style_schedule.describe()
     cond_desc = ""
     if tokenizer.has_length_tokens:
         if config.length is not None:
@@ -310,6 +342,7 @@ def main(argv: list[str] | None = None) -> int:
         num_samples=args.num_samples,
         device=device,
         tokenizer=tokenizer,
+        style_schedule=style_schedule,
     )
     elapsed = time.perf_counter() - start
 

@@ -1927,3 +1927,223 @@ def test_multi_corpus_prepare_dedup_filter_and_progressive_train_e2e(tmp_path: P
     assert "style=COMPOSER_RACHMANINOFF" in gen_proc.stdout
     assert "length=LENGTH_SHORT" in gen_proc.stdout
     _assert_valid_midi(gen_mid)
+
+
+def test_multi_style_blending_and_morphing_cli(tmp_path: Path) -> None:
+    """Black-box CLI test guarding multi-composer blending (PoE/MoE), preset & custom
+    second-based style morphing curves, KV-cache parity, CFG interoperability, and
+    strict validation (non-negative weights, valid composers, increasing timestamps).
+    """
+    from nocturne.model import ModelConfig, PianoTransformer
+    from nocturne.tokenizer import PianoTokenizer, TokenizerConfig
+
+    torch.manual_seed(7)
+    tok_cfg = TokenizerConfig()
+    tokenizer = PianoTokenizer(tok_cfg)
+    model_cfg = ModelConfig(
+        vocab_size=tokenizer.vocab_size,
+        d_model=32,
+        n_heads=2,
+        n_layers=2,
+        d_ff=64,
+        max_seq_len=32,
+        dropout=0.0,
+    )
+    model = PianoTransformer(model_cfg)
+    ckpt_path = tmp_path / "tiny_multi_style.pt"
+    torch.save(
+        {
+            "model_config": model_cfg.to_dict(),
+            "tokenizer_config": tok_cfg.to_dict(),
+            "model_state_dict": model.state_dict(),
+        },
+        ckpt_path,
+    )
+
+    # 1) Static 2-style PoE: cached vs --no-cache must match bit-for-bit across sliding window.
+    poe_cached = tmp_path / "poe_cached.mid"
+    poe_uncached = tmp_path / "poe_uncached.mid"
+    poe_proc = _run_cli(
+        "scripts/generate.py",
+        "--checkpoint",
+        str(ckpt_path),
+        "--output",
+        str(poe_cached),
+        "--style",
+        "ravel:0.5,chopin:0.5",
+        "--style-blend",
+        "poe",
+        "--length",
+        "medium",
+        "--max-new-tokens",
+        "40",
+        "--no-eos",
+        "--temperature",
+        "0.95",
+        "--top-p",
+        "0.95",
+        "--seed",
+        "101",
+        "--device",
+        "cpu",
+    )
+    assert "style=poe[RAVEL:0.50,CHOPIN:0.50]" in poe_proc.stdout
+    _assert_valid_midi(poe_cached)
+
+    _run_cli(
+        "scripts/generate.py",
+        "--checkpoint",
+        str(ckpt_path),
+        "--output",
+        str(poe_uncached),
+        "--style",
+        "ravel:0.5,chopin:0.5",
+        "--style-blend",
+        "poe",
+        "--length",
+        "medium",
+        "--max-new-tokens",
+        "40",
+        "--no-eos",
+        "--no-cache",
+        "--temperature",
+        "0.95",
+        "--top-p",
+        "0.95",
+        "--seed",
+        "101",
+        "--device",
+        "cpu",
+    )
+    assert poe_cached.read_bytes() == poe_uncached.read_bytes()
+
+    # 2) Static 3-style MoE with num_samples=2 and equal default weights.
+    moe_dir = tmp_path / "moe_samples"
+    moe_proc = _run_cli(
+        "scripts/generate.py",
+        "--checkpoint",
+        str(ckpt_path),
+        "--output",
+        str(moe_dir),
+        "--style",
+        "ravel,chopin,debussy",
+        "--style-blend",
+        "moe",
+        "--num-samples",
+        "2",
+        "--max-new-tokens",
+        "24",
+        "--no-eos",
+        "--seed",
+        "7",
+        "--device",
+        "cpu",
+    )
+    assert "style=moe[RAVEL:0.33,CHOPIN:0.33,DEBUSSY:0.33]" in moe_proc.stdout
+    for idx in range(2):
+        _assert_valid_midi(moe_dir / f"sample_{idx:03d}.mid")
+
+    # 3) Preset arch + cycle curves with CFG decay past max_seq_len.
+    arch_mid = tmp_path / "arch_morph.mid"
+    arch_proc = _run_cli(
+        "scripts/generate.py",
+        "--checkpoint",
+        str(ckpt_path),
+        "--output",
+        str(arch_mid),
+        "--style",
+        "chopin,debussy",
+        "--style-curve",
+        "arch:120s",
+        "--cfg-scale",
+        "1.3",
+        "--cfg-max-tokens",
+        "10",
+        "--max-new-tokens",
+        "38",
+        "--no-eos",
+        "--seed",
+        "42",
+        "--device",
+        "cpu",
+    )
+    assert (
+        "style=poe/cosine[0s=CHOPIN:0.90+DEBUSSY:0.10 -> 60s=CHOPIN:0.10+DEBUSSY:0.90"
+        in arch_proc.stdout
+    )
+    _assert_valid_midi(arch_mid)
+
+    cycle_mid = tmp_path / "cycle_morph.mid"
+    cycle_proc = _run_cli(
+        "scripts/generate.py",
+        "--checkpoint",
+        str(ckpt_path),
+        "--output",
+        str(cycle_mid),
+        "--style",
+        "chopin,debussy,ravel",
+        "--style-curve",
+        "cycle:90s:linear",
+        "--max-new-tokens",
+        "24",
+        "--no-eos",
+        "--seed",
+        "11",
+        "--device",
+        "cpu",
+    )
+    assert "style=poe/linear[" in cycle_proc.stdout
+    assert "30s=CHOPIN:0.05+DEBUSSY:0.90+RAVEL:0.05" in cycle_proc.stdout
+    _assert_valid_midi(cycle_mid)
+
+    # 4) Custom second-based keyframe curve with step interpolation.
+    custom_mid = tmp_path / "custom_keyframes.mid"
+    custom_proc = _run_cli(
+        "scripts/generate.py",
+        "--checkpoint",
+        str(ckpt_path),
+        "--output",
+        str(custom_mid),
+        "--style",
+        "0s=chopin:0.9,debussy:0.1; 10s=debussy:0.8,ravel:0.2; 20s=chopin:1",
+        "--style-curve",
+        "step",
+        "--max-new-tokens",
+        "24",
+        "--no-eos",
+        "--seed",
+        "19",
+        "--device",
+        "cpu",
+    )
+    assert "style=poe/step[" in custom_proc.stdout
+    _assert_valid_midi(custom_mid)
+
+    # 5) Strict input validation: negative weights, unknown composer, bad timestamps, bad preset.
+    invalid_cases = (
+        ("--style", "ravel:1.2,czerny:-0.2"),
+        ("--style", "chopin:0.5,notarealcomposer:0.5"),
+        ("--style", "10s=chopin:1; 5s=debussy:1"),
+        ("--style", "chopin", "--style-curve", "arch:60s"),
+    )
+    for extra_args in invalid_cases:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "scripts/generate.py"),
+                "--checkpoint",
+                str(ckpt_path),
+                "--output",
+                str(tmp_path / "bad.mid"),
+                "--max-new-tokens",
+                "8",
+                "--device",
+                "cpu",
+                *extra_args,
+            ],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode != 0, f"Expected failure for {extra_args}, got rc=0"
