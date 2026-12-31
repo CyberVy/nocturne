@@ -61,6 +61,7 @@ MINOR_KEY_NAMES: tuple[str, ...] = (
 DEFAULT_KS_MIN_NOTES = 4
 DEFAULT_KS_MAX_NOTE_WEIGHT_SEC = 1.5
 DEFAULT_TIMELINE_SEGMENT_SEC = 30.0
+DEFAULT_ONSET_CLUSTER_SEC = 0.040
 
 # Precomputed zero-mean unit-norm Krumhansl-Schmuckler key template matrix (24 x 12).
 _KS_KEY_LABELS: tuple[str, ...] = tuple(
@@ -150,6 +151,10 @@ class MidiMetrics:
     - ``mean_polyphony`` is the time-weighted average number of simultaneously
       active distinct pitches over non-silent (sounding) duration so chordal
       density is not distorted by pauses.
+    - ``onset_count``, ``onset_rate``, and ``mean_chord_size`` group note-on
+      events occurring within ``DEFAULT_ONSET_CLUSTER_SEC`` (40 ms) into a
+      single rhythmic onset so slow block-chord passages are distinguished
+      from fast melodic or arpeggiated passages with similar ``note_density``.
     """
 
     name: str
@@ -171,6 +176,9 @@ class MidiMetrics:
     silence_loop_flag: bool
     estimated_key: str | None = None
     key_correlation: float = 0.0
+    onset_count: int = 0
+    onset_rate: float = 0.0
+    mean_chord_size: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -226,6 +234,8 @@ class BatchMidiSummary:
     silence_loop_count: int
     repeated_pattern_rate: float
     silence_loop_rate: float
+    mean_onset_rate: float = 0.0
+    mean_chord_size: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -305,6 +315,27 @@ def _repeated_ngram_ratio(pitches: Sequence[int], ngram_size: int) -> float:
     return 1.0 - (unique_ngrams / float(total_ngrams))
 
 
+def _compute_onset_stats(
+    onset_times: Sequence[float],
+    *,
+    cluster_sec: float = DEFAULT_ONSET_CLUSTER_SEC,
+) -> tuple[int, float]:
+    """Group simultaneous note-ons within ``cluster_sec`` into rhythmic onset events.
+
+    Returns ``(onset_count, mean_chord_size)`` where ``mean_chord_size`` is the
+    average number of notes struck per onset event.
+    """
+    if not onset_times:
+        return 0, 0.0
+    onset_count = 0
+    cluster_start = -math.inf
+    for onset_sec in onset_times:
+        if onset_sec - cluster_start > cluster_sec:
+            onset_count += 1
+            cluster_start = onset_sec
+    return onset_count, len(onset_times) / float(onset_count)
+
+
 def analyze_midi(
     midi: mido.MidiFile,
     *,
@@ -316,6 +347,7 @@ def analyze_midi(
     cfg = thresholds or MetricThresholds()
 
     note_pitches: list[int] = []
+    note_onset_times: list[float] = []
     note_events: list[_NoteEvent] = []
     active_note_starts: dict[int, list[tuple[float, int]]] = {}
     active_note_counts: dict[int, int] = {}
@@ -353,6 +385,7 @@ def analyze_midi(
             pitch = int(msg.note)
             velocity = int(msg.velocity)
             note_pitches.append(pitch)
+            note_onset_times.append(total_duration_sec)
             active_note_starts.setdefault(pitch, []).append((total_duration_sec, velocity))
             active_note_counts[pitch] = active_note_counts.get(pitch, 0) + 1
             max_polyphony = max(max_polyphony, len(active_note_counts))
@@ -392,6 +425,8 @@ def analyze_midi(
 
     note_count = len(note_pitches)
     note_density = note_count / total_duration_sec if total_duration_sec > 0.0 else 0.0
+    onset_count, mean_chord_size = _compute_onset_stats(note_onset_times)
+    onset_rate = onset_count / total_duration_sec if total_duration_sec > 0.0 else 0.0
     if total_duration_sec > 0.0:
         silence_ratio = min(1.0, max(0.0, silent_duration_sec / total_duration_sec))
     else:
@@ -450,6 +485,9 @@ def analyze_midi(
         silence_loop_flag=silence_loop_flag,
         estimated_key=estimated_key,
         key_correlation=key_correlation,
+        onset_count=onset_count,
+        onset_rate=onset_rate,
+        mean_chord_size=mean_chord_size,
     )
 
 
@@ -611,6 +649,8 @@ def summarize_midi_metrics(metrics: Sequence[MidiMetrics]) -> BatchMidiSummary:
             silence_loop_count=0,
             repeated_pattern_rate=0.0,
             silence_loop_rate=0.0,
+            mean_onset_rate=0.0,
+            mean_chord_size=0.0,
         )
 
     total_notes = sum(item.note_count for item in metrics)
@@ -636,6 +676,8 @@ def summarize_midi_metrics(metrics: Sequence[MidiMetrics]) -> BatchMidiSummary:
         silence_loop_count=silence_count,
         repeated_pattern_rate=repeated_count / count,
         silence_loop_rate=silence_count / count,
+        mean_onset_rate=sum(item.onset_rate for item in metrics) / count,
+        mean_chord_size=sum(item.mean_chord_size for item in metrics) / count,
     )
 
 
@@ -723,6 +765,8 @@ def format_metrics_table(
         "Notes",
         "Dur(s)",
         "Dens",
+        "Ons/s",
+        "ChSz",
         "Sil%",
         "MaxGap",
         "Pitch(Rng)",
@@ -738,6 +782,8 @@ def format_metrics_table(
             str(item.note_count),
             f"{item.duration_sec:.2f}",
             f"{item.note_density:.2f}",
+            f"{item.onset_rate:.2f}",
+            f"{item.mean_chord_size:.2f}",
             f"{item.silence_ratio * 100.0:.1f}%",
             f"{item.max_consecutive_silence_sec:.2f}s",
             _format_pitch_span(item),
@@ -763,6 +809,8 @@ def format_metrics_table(
             f"{summary.mean_note_count:.1f}",
             f"{summary.mean_duration_sec:.2f}",
             f"{summary.mean_note_density:.2f}",
+            f"{summary.mean_onset_rate:.2f}",
+            f"{summary.mean_chord_size:.2f}",
             f"{summary.mean_silence_ratio * 100.0:.1f}%",
             f"{summary.max_consecutive_silence_sec:.2f}s",
             f"avg({summary.mean_pitch_range:.1f})",

@@ -618,6 +618,9 @@ def test_v3_cli_pipeline_tokenize_train_resume_export_generate_evaluate_dpo(
         for key in (
             "note_count",
             "duration_sec",
+            "onset_count",
+            "onset_rate",
+            "mean_chord_size",
             "silence_ratio",
             "pitch_class_entropy",
             "silence_loop_flag",
