@@ -55,7 +55,7 @@ uv sync
 pip install -e .
 ```
 
-Optional system tools for audio rendering (`scripts/render.py`): `fluidsynth` and `ffmpeg` (for `--mp3`).
+Optional system tools for local audio rendering (`scripts/render.py`): `sfizz_render` (with an `.sfz` piano library under `data/soundfonts/`) and `ffmpeg` (for `--mp3`).
 
 ## Quick Start
 
@@ -100,14 +100,13 @@ Useful sampling flags:
 
 ### 3. Render Audio Preview
 
-Download the open-license Salamander Grand Piano SoundFont once and render `.mid` to `.wav` or `.mp3`:
+Place a solo-piano `.sfz` instrument (such as Salamander Grand Piano V3 SFZ) under `data/soundfonts/` and render `.mid` to `.wav` or `.mp3` via `sfizz_render`:
 
 ```bash
-python3 scripts/render.py --download-soundfont
 python3 scripts/render.py outputs/chopin_sample.mid --mp3
 ```
 
-You can also pass a directory to batch-render all MIDI files inside it, or override the SoundFont via `--soundfont` / `NOCTURNE_SOUNDFONT`.
+You can also pass a directory to batch-render all MIDI files inside it, or override the `.sfz` instrument via `--soundfont` / `NOCTURNE_SOUNDFONT`.
 
 ## Data & Local Training
 
@@ -274,15 +273,9 @@ python3 scripts/remote_sync.py \
   --hf-repo eramth/nocturne --hf-subpath large-s1-ctx2048
 ```
 
-### Remote Sampling, Audio Setup & Evaluation
+### Remote Sampling & Evaluation
 
-Install FluidSynth, ffmpeg, and Salamander Grand SF2 on the remote host once:
-
-```bash
-python3 scripts/remote_run.py setup-audio
-```
-
-Generate composer sample(s) on the remote host, render Salamander MP3s, and pull them back locally:
+Generate composer sample(s) on the remote host, pull the lightweight `.mid` files locally, and render MP3s via local `sfizz`:
 
 ```bash
 python3 scripts/remote_run.py sample \
@@ -294,7 +287,7 @@ python3 scripts/remote_run.py sample \
 
 Pass `--device cpu` to sample without interfering with an active GPU training job.
 
-Run the full multi-GPU evaluation suite + MP3 rendering remotely and pull results:
+Run the full multi-GPU evaluation suite remotely, pull results, and render MP3s locally:
 
 ```bash
 python3 scripts/remote_run.py eval \

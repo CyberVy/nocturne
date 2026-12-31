@@ -12,17 +12,10 @@ import shlex
 import shutil
 import subprocess
 import sys
-import time
 from pathlib import Path
 from typing import Any
 
-DEFAULT_SOUNDFONT_DIRS = (
-    Path("data/soundfonts"),
-    Path("/usr/share/sounds/sf2"),
-    Path("/usr/share/soundfonts"),
-    Path("/opt/homebrew/share/soundfonts"),
-    Path("/usr/local/share/soundfonts"),
-)
+DEFAULT_SOUNDFONT_DIRS = (Path("data/soundfonts"),)
 
 
 def _run_cmd(cmd: list[str], timeout: int = 30) -> tuple[int, str, str]:
@@ -93,24 +86,33 @@ def _probe_nvidia_smi() -> dict[str, Any]:
     return {"available": True, "gpus": gpus}
 
 
-def _find_soundfonts() -> list[str]:
+def _find_sfz_instruments() -> list[str]:
     found: list[str] = []
     for directory in DEFAULT_SOUNDFONT_DIRS:
         if directory.is_dir():
-            for path in sorted(directory.glob("*.sf2")):
-                found.append(str(path))
+            for path in sorted(directory.rglob("*.sfz")):
+                if path.is_file() and len(path.relative_to(directory).parts) <= 3:
+                    found.append(str(path))
     return found
 
 
+def _find_sfizz_render() -> str | None:
+    for name in ("sfizz_render", "sfizz-render"):
+        found = shutil.which(name)
+        if found is not None:
+            return found
+    tools_dir = Path("data/tools")
+    if tools_dir.is_dir():
+        for name in ("sfizz_render", "sfizz-render"):
+            for match in sorted(tools_dir.rglob(name)):
+                if match.is_file() and os.access(match, os.X_OK):
+                    return str(match)
+    return None
+
+
 def collect_local_report() -> dict[str, Any]:
-    """Inspect the current host's Python, GPU, ML libraries, and FluidSynth readiness."""
-    fluidsynth_path = shutil.which("fluidsynth")
-    fluidsynth_version = None
-    if fluidsynth_path is not None:
-        code, out, err = _run_cmd([fluidsynth_path, "--version"])
-        text = out or err
-        if code == 0 and text:
-            fluidsynth_version = text.splitlines()[0].strip()
+    """Inspect the current host's Python, GPU, ML libraries, and audio rendering readiness."""
+    sfizz_path = _find_sfizz_render()
 
     ffmpeg_path = shutil.which("ffmpeg")
     ffmpeg_version = None
@@ -137,11 +139,10 @@ def collect_local_report() -> dict[str, Any]:
             "numpy": _probe_module("numpy"),
             "pytest": _probe_module("pytest"),
         },
-        "fluidsynth": {
-            "installed": fluidsynth_path is not None,
-            "path": fluidsynth_path,
-            "version": fluidsynth_version,
-            "soundfonts": _find_soundfonts(),
+        "sfizz": {
+            "installed": sfizz_path is not None,
+            "path": sfizz_path,
+            "instruments": _find_sfz_instruments(),
         },
         "ffmpeg": {
             "installed": ffmpeg_path is not None,
@@ -211,12 +212,7 @@ def probe_remote(remote_dir: str, timeout: int = 120) -> dict[str, Any]:
     return report
 
 
-def install_remote_deps(
-    remote_dir: str,
-    install_fluidsynth: bool = False,
-    install_soundfont: bool = False,
-    timeout: int = 300,
-) -> None:
+def install_remote_deps(remote_dir: str, timeout: int = 300) -> None:
     """Install lightweight missing runtime dependencies on the remote GPU instance."""
     rexec_bin = shutil.which("rexec")
     if rexec_bin is None:
@@ -226,65 +222,13 @@ def install_remote_deps(
         f"mkdir -p {shlex.quote(remote_dir)}",
         'python3 -c "import mido" 2>/dev/null || python3 -m pip install -q mido',
     ]
-    if install_fluidsynth:
-        commands.append(
-            "(command -v fluidsynth >/dev/null 2>&1 && command -v ffmpeg >/dev/null 2>&1) || "
-            "(apt-get update -qq && DEBIAN_FRONTEND=noninteractive "
-            "apt-get install -y -qq fluidsynth fluid-soundfont-gm ffmpeg)"
-        )
-    if install_soundfont:
-        commands.append(
-            f"cd {shlex.quote(remote_dir)} && PYTHONPATH=. python3 scripts/render.py --download-soundfont"
-        )
-
     full_cmd = " && ".join(commands)
-    if not (install_fluidsynth or install_soundfont):
-        code, out, err = _run_cmd(
-            [rexec_bin, "exec", "--timeout", str(timeout * 1000), full_cmd],
-            timeout=timeout,
-        )
-        if code != 0:
-            raise RuntimeError(f"remote install failed ({code}): {err or out}")
-        return
-
-    code, out, err = _run_cmd([rexec_bin, "exec", "-d", full_cmd], timeout=60)
-    if code != 0 or not out.strip():
-        raise RuntimeError(f"failed submitting detached remote install ({code}): {err or out}")
-    task_id = out.strip().splitlines()[-1].strip()
-
-    deadline = time.monotonic() + max(60, timeout)
-    while time.monotonic() < deadline:
-        s_code, s_out, _ = _run_cmd([rexec_bin, "task", "status", task_id], timeout=30)
-        if s_code != 0:
-            time.sleep(10)
-            continue
-        status_line = next(
-            (ln.strip() for ln in s_out.splitlines() if ln.strip().lower().startswith("status")),
-            "",
-        )
-        exit_line = next(
-            (ln.strip() for ln in s_out.splitlines() if ln.strip().lower().startswith("exit")),
-            "",
-        )
-        low = status_line.lower()
-        if any(tok in low for tok in ("failed", "killed", "error", "canceled", "cancelled")):
-            _, log_out, log_err = _run_cmd([rexec_bin, "task", "logs", "--tail", "30", task_id])
-            raise RuntimeError(
-                f"remote install task {task_id} failed ({status_line} {exit_line}): "
-                f"{log_out or log_err}"
-            )
-        if any(tok in low for tok in ("completed", "succeeded", "done")) or (
-            "exited" in low and "running" not in low
-        ):
-            if exit_line and not exit_line.rstrip().endswith("0"):
-                _, log_out, log_err = _run_cmd([rexec_bin, "task", "logs", "--tail", "30", task_id])
-                raise RuntimeError(
-                    f"remote install task {task_id} exited non-zero ({exit_line}): "
-                    f"{log_out or log_err}"
-                )
-            return
-        time.sleep(10)
-    raise RuntimeError(f"remote install task {task_id} timed out after {timeout}s")
+    code, out, err = _run_cmd(
+        [rexec_bin, "exec", "--timeout", str(timeout * 1000), full_cmd],
+        timeout=timeout,
+    )
+    if code != 0:
+        raise RuntimeError(f"remote install failed ({code}): {err or out}")
 
 
 def format_report(title: str, report: dict[str, Any]) -> str:
@@ -317,12 +261,12 @@ def format_report(title: str, report: dict[str, Any]) -> str:
             detail = f"MISSING ({pkg['error']})"
         lines.append(f"Package {pkg_name:<6}: {detail}")
 
-    fs = report["fluidsynth"]
-    if fs["installed"]:
-        sf_info = ", ".join(fs["soundfonts"]) if fs["soundfonts"] else "none found"
-        lines.append(f"FluidSynth: {fs['version'] or fs['path']} (soundfonts: {sf_info})")
+    sf = report.get("sfizz", {})
+    if sf.get("installed"):
+        sfz_info = ", ".join(sf.get("instruments", [])) or "none found"
+        lines.append(f"sfizz:      {sf.get('path')} (sfz: {sfz_info})")
     else:
-        lines.append("FluidSynth: MISSING")
+        lines.append("sfizz:      MISSING")
 
     ff = report.get("ffmpeg", {})
     if ff.get("installed"):
@@ -359,22 +303,6 @@ def main(argv: list[str] | None = None) -> int:
         help="Install missing lightweight Python packages (mido) on the remote host.",
     )
     parser.add_argument(
-        "--install-fluidsynth",
-        action="store_true",
-        help=(
-            "With --install-remote, also ensure fluidsynth, fluid-soundfont-gm, and ffmpeg "
-            "are installed via apt."
-        ),
-    )
-    parser.add_argument(
-        "--install-soundfont",
-        action="store_true",
-        help=(
-            "Idempotently download the Salamander Grand Piano SF2 into data/soundfonts/ "
-            "(on remote when paired with --install-remote, or locally otherwise)."
-        ),
-    )
-    parser.add_argument(
         "--json",
         action="store_true",
         help="Emit machine-readable JSON output.",
@@ -386,16 +314,7 @@ def main(argv: list[str] | None = None) -> int:
     resolved_remote_dir = _resolve_remote_dir(args.remote_dir) if run_remote else ""
 
     if args.install_remote:
-        install_remote_deps(
-            remote_dir=resolved_remote_dir,
-            install_fluidsynth=args.install_fluidsynth,
-            install_soundfont=args.install_soundfont,
-            timeout=900 if args.install_soundfont else 300,
-        )
-    elif args.install_soundfont:
-        from nocturne.render import download_concert_grand_soundfont
-
-        download_concert_grand_soundfont()
+        install_remote_deps(remote_dir=resolved_remote_dir, timeout=300)
 
     results: dict[str, Any] = {}
     if run_local:

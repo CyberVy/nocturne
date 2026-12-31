@@ -231,17 +231,18 @@ def _render_mp3_previews(
     mp3_bitrate: str,
     keep_wav: bool,
 ) -> list[Path]:
-    sf2 = soundfont or find_default_soundfont(soundfont_dir=soundfont_dir)
-    if sf2 is None:
+    sfz = soundfont or find_default_soundfont(soundfont_dir=soundfont_dir)
+    if sfz is None:
         raise FileNotFoundError(
-            "No SoundFont found for MP3 rendering; pass --soundfont or install Salamander Grand."
+            "No SFZ instrument found for MP3 rendering; pass --soundfont or place a .sfz "
+            "instrument under data/soundfonts/."
         )
     ffmpeg_bin = shutil.which("ffmpeg")
     if ffmpeg_bin is None:
         raise RuntimeError("ffmpeg binary not found in PATH for MP3 encoding")
 
-    print(f"Rendering {len(midi_paths)} MIDI files with SoundFont: {sf2}", flush=True)
-    render_cfg = RenderConfig(soundfont_path=sf2)
+    print(f"Rendering {len(midi_paths)} MIDI files with sfizz: {sfz}", flush=True)
+    render_cfg = RenderConfig(soundfont_path=sfz)
     mp3_paths: list[Path] = []
     for midi_path in midi_paths:
         wav_path = midi_path.with_suffix(".wav")
@@ -336,14 +337,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--render-mp3",
         action="store_true",
-        help="Render generated MIDI files to MP3 previews via FluidSynth + ffmpeg.",
+        help="Render generated MIDI files to MP3 previews via sfizz + ffmpeg.",
     )
-    parser.add_argument("--soundfont", type=Path, default=None, help="Optional .sf2 path.")
+    parser.add_argument("--soundfont", type=Path, default=None, help="Optional .sfz path.")
     parser.add_argument(
         "--soundfont-dir",
         type=Path,
         default=DEFAULT_LOCAL_SOUNDFONT_DIR,
-        help="SoundFont directory (default: data/soundfonts).",
+        help="SFZ instrument directory (default: data/soundfonts).",
     )
     parser.add_argument("--mp3-bitrate", default="256k", help="MP3 bitrate (default: 256k).")
     parser.add_argument("--keep-wav", action="store_true", help="Keep intermediate .wav files.")

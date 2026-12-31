@@ -451,57 +451,20 @@ def cmd_hf_pull_ckpt(args: argparse.Namespace) -> int:
     return 0
 
 
-def _ensure_remote_audio(
-    rexec_bin: str,
-    remote_dir: str,
-    *,
-    detach: bool = False,
-    poll_sec: int = 10,
-) -> None:
-    """Idempotently ensure FluidSynth, ffmpeg, and Salamander Grand SF2 exist on remote."""
-    quoted_dir = shlex.quote(remote_dir.rstrip("/"))
-    probe_cmd = (
-        f"cd {quoted_dir} && command -v fluidsynth >/dev/null 2>&1 && "
-        "command -v ffmpeg >/dev/null 2>&1 && "
-        "test -s data/soundfonts/SalamanderGrandPiano-V3+20200602.sf2 && echo READY || echo MISSING"
-    )
-    proc = _run([rexec_bin, "exec", probe_cmd], capture=True)
-    if proc.stdout.strip().endswith("READY"):
-        return
-
-    print(f"Installing remote FluidSynth + ffmpeg + Salamander SF2 in {remote_dir}...", flush=True)
-    _run_detached_cmd(
-        rexec_bin,
-        remote_dir,
-        "setup_audio.sh",
-        [
-            (
-                "(command -v fluidsynth >/dev/null 2>&1 && command -v ffmpeg >/dev/null 2>&1) || "
-                "(apt-get update -qq && DEBIAN_FRONTEND=noninteractive "
-                "apt-get install -y -qq fluidsynth fluid-soundfont-gm ffmpeg)"
-            ),
-            "python3 scripts/render.py --download-soundfont",
-        ],
-        label="setup-audio",
-        detach=detach,
-        poll_sec=poll_sec,
-    )
-
-
-def cmd_setup_audio(args: argparse.Namespace) -> int:
-    rexec_bin = _require_rexec()
-    remote_dir = resolve_remote_dir(args.remote_dir, rexec_bin)
-    if not args.no_sync:
-        cmd_sync(argparse.Namespace(remote_dir=remote_dir, skip_deps=True))
-    _ensure_remote_audio(
-        rexec_bin,
-        remote_dir,
-        detach=args.detach,
-        poll_sec=args.poll_interval,
-    )
-    if not args.detach:
-        print("Remote audio environment ready.", flush=True)
-    return 0
+def _render_local_mp3(local_dir: Path, *, mp3_bitrate: str, keep_wav: bool) -> None:
+    """Render pulled MIDI files locally via sfizz + ffmpeg."""
+    cmd = [
+        sys.executable,
+        "scripts/render.py",
+        str(local_dir),
+        "--mp3",
+        "--mp3-bitrate",
+        mp3_bitrate,
+    ]
+    if keep_wav:
+        cmd.append("--keep-wav")
+    print(f"Rendering local MP3 previews in {local_dir} via sfizz...", flush=True)
+    _run(cmd)
 
 
 def _auto_max_tokens_line(ckpt_rel: str) -> str:
@@ -682,19 +645,6 @@ def cmd_sample(args: argparse.Namespace) -> int:
         else:
             lines.append(gen_shell)
 
-    if args.render_mp3:
-        render_cmd = [
-            "python3",
-            "scripts/render.py",
-            out_rel,
-            "--mp3",
-            "--mp3-bitrate",
-            args.mp3_bitrate,
-        ]
-        if args.keep_wav:
-            render_cmd.append("--keep-wav")
-        lines.append(" ".join(shlex.quote(tok) for tok in render_cmd))
-
     script_body = "\n".join(lines) + "\n"
     if args.dry_run:
         print("=== DRY RUN REMOTE SAMPLE SCRIPT ===")
@@ -705,8 +655,6 @@ def cmd_sample(args: argparse.Namespace) -> int:
         cmd_sync(argparse.Namespace(remote_dir=remote_dir, skip_deps=False))
     if args.push_checkpoint:
         _push_optional_checkpoint(rexec_bin, remote_dir, ckpt_rel)
-    if args.render_mp3:
-        _ensure_remote_audio(rexec_bin, remote_dir)
 
     script_name = f"sample_{Path(out_rel).name}.sh"
     task_id = _submit_detached_script(rexec_bin, remote_dir, script_name, script_body)
@@ -725,6 +673,8 @@ def cmd_sample(args: argparse.Namespace) -> int:
         local_out_dir.parent.mkdir(parents=True, exist_ok=True)
         print(f"Pulling sample outputs: {remote_out_dir} -> {local_out_dir}", flush=True)
         _run([rexec_bin, "pull", "-r", "-f", remote_out_dir, str(local_out_dir)])
+        if args.render_mp3:
+            _render_local_mp3(local_out_dir, mp3_bitrate=args.mp3_bitrate, keep_wav=args.keep_wav)
         print(f"Sample outputs ready at {local_out_dir}", flush=True)
     return 0
 
@@ -758,10 +708,6 @@ def cmd_eval(args: argparse.Namespace) -> int:
         eval_cmd.extend(["--dry-multiplier", str(args.dry_multiplier)])
     if args.skip_existing:
         eval_cmd.append("--skip-existing")
-    if args.render_mp3:
-        eval_cmd.extend(["--render-mp3", "--mp3-bitrate", args.mp3_bitrate])
-        if args.keep_wav:
-            eval_cmd.append("--keep-wav")
     if args.extra_eval_args:
         eval_cmd.extend(shlex.split(args.extra_eval_args))
 
@@ -789,9 +735,6 @@ def cmd_eval(args: argparse.Namespace) -> int:
     if args.push_checkpoint:
         _push_optional_checkpoint(rexec_bin, remote_dir, ckpt_rel)
 
-    if args.render_mp3:
-        _ensure_remote_audio(rexec_bin, remote_dir)
-
     script_name = f"eval_{Path(out_rel).name}.sh"
     task_id = _submit_detached_script(rexec_bin, remote_dir, script_name, script_body)
     print(f"Submitted detached eval task: {task_id} -> {remote_out_dir}", flush=True)
@@ -809,6 +752,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
         local_out_dir.parent.mkdir(parents=True, exist_ok=True)
         print(f"Pulling eval outputs: {remote_out_dir} -> {local_out_dir}", flush=True)
         _run([rexec_bin, "pull", "-r", "-f", remote_out_dir, str(local_out_dir)])
+        if args.render_mp3:
+            _render_local_mp3(local_out_dir, mp3_bitrate=args.mp3_bitrate, keep_wav=args.keep_wav)
         print(f"Eval outputs ready at {local_out_dir}", flush=True)
     return 0
 
@@ -1220,19 +1165,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_hf_pull_ckpt.add_argument("--poll-interval", type=int, default=10)
     p_hf_pull_ckpt.set_defaults(func=cmd_hf_pull_ckpt)
 
-    p_audio = sub.add_parser(
-        "setup-audio",
-        help="Idempotently install FluidSynth, ffmpeg, and Salamander Grand SF2 on remote.",
-    )
-    p_audio.add_argument("--remote-dir", default=None, help=remote_dir_help)
-    p_audio.add_argument("--no-sync", action="store_true")
-    p_audio.add_argument("--detach", action="store_true")
-    p_audio.add_argument("--poll-interval", type=int, default=10)
-    p_audio.set_defaults(func=cmd_setup_audio)
-
     p_sample = sub.add_parser(
         "sample",
-        help="Generate on-demand composer sample(s) on remote, render Salamander MP3, and pull locally.",
+        help="Generate on-demand composer sample(s) on remote, pull MIDI, and render locally via sfizz.",
     )
     p_sample.add_argument("--remote-dir", default=None, help=remote_dir_help)
     p_sample.add_argument(
@@ -1288,7 +1223,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_eval = sub.add_parser(
         "eval",
-        help="Run remote multi-GPU eval_suite + Salamander MP3 rendering and pull results locally.",
+        help="Run remote multi-GPU eval_suite, pull MIDIs/metrics, and render MP3s locally via sfizz.",
     )
     p_eval.add_argument("--remote-dir", default=None, help=remote_dir_help)
     p_eval.add_argument(
