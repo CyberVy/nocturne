@@ -6,6 +6,8 @@ import contextlib
 import json
 import math
 import os
+import signal
+import threading
 import time
 from collections.abc import Iterator
 from dataclasses import asdict, dataclass, replace
@@ -226,6 +228,48 @@ def _create_grad_scaler(device_type: str, enabled: bool) -> Any:
     if amp_scaler is not None:
         return amp_scaler(device_type, enabled=enabled)
     return torch.cuda.amp.GradScaler(enabled=enabled)
+
+
+class _GracefulSignalGuard:
+    """Capture SIGUSR1 (save & continue) and SIGTERM/SIGINT (save & exit)."""
+
+    def __init__(self) -> None:
+        self.save_requested = False
+        self.stop_requested = False
+        self.last_signal_name: str | None = None
+        self._prev_handlers: dict[int, Any] = {}
+        self._active = threading.current_thread() is threading.main_thread()
+
+    def _handle_save_only(self, signum: int, _frame: Any) -> None:
+        self.save_requested = True
+        self.last_signal_name = signal.Signals(signum).name
+
+    def _handle_save_and_stop(self, signum: int, _frame: Any) -> None:
+        if self.stop_requested and signum == signal.SIGINT:
+            raise KeyboardInterrupt
+        self.save_requested = True
+        self.stop_requested = True
+        self.last_signal_name = signal.Signals(signum).name
+
+    def clear_save(self) -> None:
+        self.save_requested = False
+
+    def __enter__(self) -> _GracefulSignalGuard:
+        if not self._active:
+            return self
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            self._prev_handlers[sig] = signal.getsignal(sig)
+            signal.signal(sig, self._handle_save_and_stop)
+        if hasattr(signal, "SIGUSR1"):
+            sig_usr1 = signal.SIGUSR1
+            self._prev_handlers[sig_usr1] = signal.getsignal(sig_usr1)
+            signal.signal(sig_usr1, self._handle_save_only)
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        for sig, prev in self._prev_handlers.items():
+            signal.signal(sig, prev)
+        self._prev_handlers.clear()
 
 
 def _autocast_context(device: torch.device, dtype: torch.dtype | None) -> Any:
@@ -1058,203 +1102,233 @@ def _train_loop(
 
     last_train_loss: float | None = None
     last_val_loss: float | None = None
+    final_step = start_step
     interval_start = time.perf_counter()
     interval_tokens = 0
 
-    for step in range(start_step + 1, train_config.max_steps + 1):
-        lr = get_lr(step - 1, train_config)
-        for group in optimizer.param_groups:
-            group["lr"] = lr
+    with _GracefulSignalGuard() as signal_guard:
+        for step in range(start_step + 1, train_config.max_steps + 1):
+            lr = get_lr(step - 1, train_config)
+            for group in optimizer.param_groups:
+                group["lr"] = lr
 
-        optimizer.zero_grad(set_to_none=True)
-        accum_loss = 0.0
-        step_loss_sum = 0.0
-        step_tokens = 0
+            optimizer.zero_grad(set_to_none=True)
+            accum_loss = 0.0
+            step_loss_sum = 0.0
+            step_tokens = 0
 
-        for micro_step in range(train_config.grad_accum_steps):
-            input_ids, target_ids = next(batch_iter)
-            valid_tokens = int((target_ids != pad_id).sum().item())
-            input_ids = input_ids.to(device, non_blocking=pin_memory)
-            target_ids = target_ids.to(device, non_blocking=pin_memory)
-            step_tokens += valid_tokens
+            for micro_step in range(train_config.grad_accum_steps):
+                input_ids, target_ids = next(batch_iter)
+                valid_tokens = int((target_ids != pad_id).sum().item())
+                input_ids = input_ids.to(device, non_blocking=pin_memory)
+                target_ids = target_ids.to(device, non_blocking=pin_memory)
+                step_tokens += valid_tokens
 
-            sync_context = (
-                model.no_sync()
-                if isinstance(model, DDP) and micro_step < train_config.grad_accum_steps - 1
-                else contextlib.nullcontext()
-            )
-            with sync_context:
-                with _autocast_context(device, autocast_dtype):
-                    logits, loss = model(input_ids, targets=target_ids)
-                    assert loss is not None
-                    if use_bucketed:
-                        if valid_tokens == 0:
-                            scaled_loss = logits.sum() * 0.0
-                        else:
-                            scaled_loss = loss * (valid_tokens / ref_step_tokens)
-                    else:
-                        scaled_loss = loss / train_config.grad_accum_steps
-
-                if use_bucketed:
-                    if valid_tokens > 0:
-                        step_loss_sum += float(loss.item()) * valid_tokens
-                else:
-                    accum_loss += float(loss.item()) / train_config.grad_accum_steps
-                scaler.scale(scaled_loss).backward()
-
-        scaler.unscale_(optimizer)
-        if use_bucketed:
-            if dist_ctx.enabled:
-                step_stats = torch.tensor(
-                    [step_loss_sum, float(step_tokens)], dtype=torch.float64, device=device
+                sync_context = (
+                    model.no_sync()
+                    if isinstance(model, DDP) and micro_step < train_config.grad_accum_steps - 1
+                    else contextlib.nullcontext()
                 )
-                dist.all_reduce(step_stats, op=dist.ReduceOp.SUM)
-                global_loss_sum = float(step_stats[0].item())
-                global_step_tokens = int(step_stats[1].item())
-                if global_step_tokens > 0:
-                    grad_rescale = (ref_step_tokens * dist_ctx.world_size) / global_step_tokens
-                    accum_loss = global_loss_sum / global_step_tokens
+                with sync_context:
+                    with _autocast_context(device, autocast_dtype):
+                        logits, loss = model(input_ids, targets=target_ids)
+                        assert loss is not None
+                        if use_bucketed:
+                            if valid_tokens == 0:
+                                scaled_loss = logits.sum() * 0.0
+                            else:
+                                scaled_loss = loss * (valid_tokens / ref_step_tokens)
+                        else:
+                            scaled_loss = loss / train_config.grad_accum_steps
+
+                    if use_bucketed:
+                        if valid_tokens > 0:
+                            step_loss_sum += float(loss.item()) * valid_tokens
+                    else:
+                        accum_loss += float(loss.item()) / train_config.grad_accum_steps
+                    scaler.scale(scaled_loss).backward()
+
+            scaler.unscale_(optimizer)
+            if use_bucketed:
+                if dist_ctx.enabled:
+                    step_stats = torch.tensor(
+                        [step_loss_sum, float(step_tokens)], dtype=torch.float64, device=device
+                    )
+                    dist.all_reduce(step_stats, op=dist.ReduceOp.SUM)
+                    global_loss_sum = float(step_stats[0].item())
+                    global_step_tokens = int(step_stats[1].item())
+                    if global_step_tokens > 0:
+                        grad_rescale = (ref_step_tokens * dist_ctx.world_size) / global_step_tokens
+                        accum_loss = global_loss_sum / global_step_tokens
+                    else:
+                        grad_rescale = 0.0
+                        accum_loss = 0.0
+                elif step_tokens > 0:
+                    grad_rescale = ref_step_tokens / step_tokens
+                    accum_loss = step_loss_sum / step_tokens
                 else:
                     grad_rescale = 0.0
                     accum_loss = 0.0
-            elif step_tokens > 0:
-                grad_rescale = ref_step_tokens / step_tokens
-                accum_loss = step_loss_sum / step_tokens
+
+                if grad_rescale != 1.0:
+                    for param in raw_model.parameters():
+                        if param.grad is not None:
+                            param.grad.mul_(grad_rescale)
+
+            if train_config.grad_clip > 0.0:
+                grad_norm = float(
+                    torch.nn.utils.clip_grad_norm_(
+                        raw_model.parameters(), train_config.grad_clip
+                    ).item()
+                )
             else:
-                grad_rescale = 0.0
-                accum_loss = 0.0
+                grad_norm = 0.0
 
-            if grad_rescale != 1.0:
-                for param in raw_model.parameters():
-                    if param.grad is not None:
-                        param.grad.mul_(grad_rescale)
+            scaler.step(optimizer)
+            scaler.update()
 
-        if train_config.grad_clip > 0.0:
-            grad_norm = float(
-                torch.nn.utils.clip_grad_norm_(
-                    raw_model.parameters(), train_config.grad_clip
-                ).item()
-            )
-        else:
-            grad_norm = 0.0
+            final_step = step
+            last_train_loss = accum_loss
+            interval_tokens += step_tokens
 
-        scaler.step(optimizer)
-        scaler.update()
-
-        last_train_loss = accum_loss
-        interval_tokens += step_tokens
-
-        is_last_step = step == train_config.max_steps
-        if step % train_config.log_interval == 0 or step == start_step + 1 or is_last_step:
-            logged_loss = accum_loss
-            logged_tokens = interval_tokens
+            sig_save = signal_guard.save_requested
+            sig_stop = signal_guard.stop_requested
             if dist_ctx.enabled:
-                log_stats = torch.tensor(
-                    [logged_loss, float(logged_tokens)], dtype=torch.float64, device=device
+                sig_flags = torch.tensor(
+                    [int(sig_save), int(sig_stop)], dtype=torch.int64, device=device
                 )
-                dist.all_reduce(log_stats, op=dist.ReduceOp.SUM)
-                logged_loss = float(log_stats[0].item()) / dist_ctx.world_size
-                logged_tokens = int(log_stats[1].item())
-            last_train_loss = logged_loss
-            elapsed = max(1e-6, time.perf_counter() - interval_start)
-            tok_per_sec = logged_tokens / elapsed
-            if dist_ctx.is_master:
-                print(
-                    f"step={step:>5d}/{train_config.max_steps} | "
-                    f"loss={logged_loss:.4f} | lr={lr:.2e} | grad_norm={grad_norm:.2f} | "
-                    f"tok/s={tok_per_sec:,.0f} | dt={elapsed:.2f}s",
-                    flush=True,
-                )
-                _append_metric(
-                    metrics_path,
-                    {
-                        "type": "train",
-                        "step": step,
-                        "loss": round(logged_loss, 6),
-                        "lr": lr,
-                        "grad_norm": round(grad_norm, 4),
-                        "tokens_per_sec": round(tok_per_sec, 1),
-                        "elapsed_sec": round(elapsed, 3),
-                    },
-                )
-            interval_start = time.perf_counter()
-            interval_tokens = 0
+                dist.all_reduce(sig_flags, op=dist.ReduceOp.MAX)
+                sig_save = bool(sig_flags[0].item())
+                sig_stop = bool(sig_flags[1].item())
 
-        should_eval = step % train_config.eval_interval == 0 or is_last_step
-        should_save = step % train_config.save_interval == 0 or should_eval
+            is_last_step = step == train_config.max_steps
+            if (
+                step % train_config.log_interval == 0
+                or step == start_step + 1
+                or is_last_step
+                or sig_save
+            ):
+                logged_loss = accum_loss
+                logged_tokens = interval_tokens
+                if dist_ctx.enabled:
+                    log_stats = torch.tensor(
+                        [logged_loss, float(logged_tokens)], dtype=torch.float64, device=device
+                    )
+                    dist.all_reduce(log_stats, op=dist.ReduceOp.SUM)
+                    logged_loss = float(log_stats[0].item()) / dist_ctx.world_size
+                    logged_tokens = int(log_stats[1].item())
+                last_train_loss = logged_loss
+                elapsed = max(1e-6, time.perf_counter() - interval_start)
+                tok_per_sec = logged_tokens / elapsed
+                if dist_ctx.is_master:
+                    print(
+                        f"step={step:>5d}/{train_config.max_steps} | "
+                        f"loss={logged_loss:.4f} | lr={lr:.2e} | grad_norm={grad_norm:.2f} | "
+                        f"tok/s={tok_per_sec:,.0f} | dt={elapsed:.2f}s",
+                        flush=True,
+                    )
+                    _append_metric(
+                        metrics_path,
+                        {
+                            "type": "train",
+                            "step": step,
+                            "loss": round(logged_loss, 6),
+                            "lr": lr,
+                            "grad_norm": round(grad_norm, 4),
+                            "tokens_per_sec": round(tok_per_sec, 1),
+                            "elapsed_sec": round(elapsed, 3),
+                        },
+                    )
+                interval_start = time.perf_counter()
+                interval_tokens = 0
 
-        if should_eval and len(val_dataset) > 0:
-            eval_metrics = evaluate(
-                raw_model,
-                val_loader,
-                device=device,
-                autocast_dtype=autocast_dtype,
-                max_batches=train_config.eval_max_batches,
-            )
-            val_loss = eval_metrics["val_loss"]
-            val_ppl = eval_metrics["val_ppl"]
-            last_val_loss = val_loss
-            improved = val_loss < best_val_loss
-            if improved:
-                best_val_loss = val_loss
+            should_eval = step % train_config.eval_interval == 0 or is_last_step
+            should_save = step % train_config.save_interval == 0 or should_eval or sig_save
 
-            if dist_ctx.is_master:
-                print(
-                    f"[eval] step={step:>5d} | val_loss={val_loss:.4f} | "
-                    f"val_ppl={val_ppl:.2f} | best_val_loss={best_val_loss:.4f}"
-                    + (" *" if improved else ""),
-                    flush=True,
+            if should_eval and len(val_dataset) > 0:
+                eval_metrics = evaluate(
+                    raw_model,
+                    val_loader,
+                    device=device,
+                    autocast_dtype=autocast_dtype,
+                    max_batches=train_config.eval_max_batches,
                 )
-                _append_metric(
-                    metrics_path,
-                    {
-                        "type": "eval",
-                        "step": step,
-                        "val_loss": round(val_loss, 6),
-                        "val_ppl": round(val_ppl, 4),
-                        "best_val_loss": round(best_val_loss, 6),
-                        "val_tokens": int(eval_metrics["val_tokens"]),
-                    },
-                )
-
+                val_loss = eval_metrics["val_loss"]
+                val_ppl = eval_metrics["val_ppl"]
+                last_val_loss = val_loss
+                improved = val_loss < best_val_loss
                 if improved:
-                    save_checkpoint(
-                        best_path,
-                        model=raw_model,
-                        optimizer=optimizer,
-                        scaler=scaler,
-                        step=step,
-                        best_val_loss=best_val_loss,
-                        tokenizer_config=tokenizer_config,
-                        train_config=train_config,
-                    )
-                    save_inference_checkpoint(
-                        best_inference_path,
-                        model=raw_model,
-                        step=step,
-                        best_val_loss=best_val_loss,
-                        tokenizer_config=tokenizer_config,
-                    )
-                    best_saved = True
-                    best_inference_saved = True
+                    best_val_loss = val_loss
 
-        if should_save and dist_ctx.is_master:
-            save_checkpoint(
-                latest_path,
-                model=raw_model,
-                optimizer=optimizer,
-                scaler=scaler,
-                step=step,
-                best_val_loss=best_val_loss,
-                tokenizer_config=tokenizer_config,
-                train_config=train_config,
-            )
+                if dist_ctx.is_master:
+                    print(
+                        f"[eval] step={step:>5d} | val_loss={val_loss:.4f} | "
+                        f"val_ppl={val_ppl:.2f} | best_val_loss={best_val_loss:.4f}"
+                        + (" *" if improved else ""),
+                        flush=True,
+                    )
+                    _append_metric(
+                        metrics_path,
+                        {
+                            "type": "eval",
+                            "step": step,
+                            "val_loss": round(val_loss, 6),
+                            "val_ppl": round(val_ppl, 4),
+                            "best_val_loss": round(best_val_loss, 6),
+                            "val_tokens": int(eval_metrics["val_tokens"]),
+                        },
+                    )
+
+                    if improved:
+                        save_checkpoint(
+                            best_path,
+                            model=raw_model,
+                            optimizer=optimizer,
+                            scaler=scaler,
+                            step=step,
+                            best_val_loss=best_val_loss,
+                            tokenizer_config=tokenizer_config,
+                            train_config=train_config,
+                        )
+                        save_inference_checkpoint(
+                            best_inference_path,
+                            model=raw_model,
+                            step=step,
+                            best_val_loss=best_val_loss,
+                            tokenizer_config=tokenizer_config,
+                        )
+                        best_saved = True
+                        best_inference_saved = True
+
+            if should_save and dist_ctx.is_master:
+                save_checkpoint(
+                    latest_path,
+                    model=raw_model,
+                    optimizer=optimizer,
+                    scaler=scaler,
+                    step=step,
+                    best_val_loss=best_val_loss,
+                    tokenizer_config=tokenizer_config,
+                    train_config=train_config,
+                )
+                if sig_save:
+                    sig_label = signal_guard.last_signal_name or "SIGNAL"
+                    action = "stopping gracefully" if sig_stop else "continuing"
+                    print(
+                        f"[signal] Received {sig_label}; saved {latest_path} at "
+                        f"step={step} ({action})",
+                        flush=True,
+                    )
+            if sig_save:
+                signal_guard.clear_save()
+            if sig_stop:
+                break
 
     if dist_ctx.enabled:
         dist.barrier()
 
     return TrainResult(
-        final_step=max(start_step, train_config.max_steps),
+        final_step=final_step,
         best_val_loss=best_val_loss,
         last_train_loss=last_train_loss,
         last_val_loss=last_val_loss,
