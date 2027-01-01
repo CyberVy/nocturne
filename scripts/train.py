@@ -325,20 +325,24 @@ def main(argv: list[str] | None = None) -> int:
         args.auto_resume and (args.output_dir / "latest.pt").is_file()
     )
     model_config: ModelConfig | None = None
+    dropout_override: float | None = None
     if not will_resume:
-        overrides: dict[str, Any] = {}
+        arch_overrides: dict[str, Any] = {}
         if args.d_model is not None:
-            overrides["d_model"] = args.d_model
+            arch_overrides["d_model"] = args.d_model
         if args.n_heads is not None:
-            overrides["n_heads"] = args.n_heads
+            arch_overrides["n_heads"] = args.n_heads
         if args.n_layers is not None:
-            overrides["n_layers"] = args.n_layers
+            arch_overrides["n_layers"] = args.n_layers
         if args.d_ff is not None:
-            overrides["d_ff"] = args.d_ff
-        if args.dropout is not None:
-            overrides["dropout"] = args.dropout
+            arch_overrides["d_ff"] = args.d_ff
 
-        if overrides:
+        if args.init_from is not None and not arch_overrides:
+            dropout_override = args.dropout
+        elif arch_overrides or args.dropout is not None:
+            overrides = dict(arch_overrides)
+            if args.dropout is not None:
+                overrides["dropout"] = args.dropout
             if args.rope_theta is not None:
                 overrides["rope_theta"] = args.rope_theta
             metadata = load_dataset_metadata(args.token_dir)
@@ -362,6 +366,7 @@ def main(argv: list[str] | None = None) -> int:
         model_config=model_config,
         resume_from=args.resume,
         init_from=args.init_from,
+        dropout_override=dropout_override,
     )
     if int(os.environ.get("RANK", "0")) == 0:
         print(

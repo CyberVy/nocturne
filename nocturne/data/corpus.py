@@ -1216,8 +1216,13 @@ def process_entries(
                 seen_exact_hashes.add(out.exact_hash)
 
             tokens_u16 = np.frombuffer(out.tokens_bytes, dtype=np.uint16).copy()
-            length_tok = tokenizer.duration_ms_to_length_token(float(out.metrics.token_duration_ms))
-            length_bucket = tokenizer.token_to_name(length_tok)
+            length_bucket = (
+                tokenizer.token_to_name(
+                    tokenizer.duration_ms_to_length_token(float(out.metrics.token_duration_ms))
+                )
+                if tokenizer.has_length_tokens
+                else "LENGTH_UNSPEC"
+            )
             pieces.append(
                 TokenizedPiece(
                     entry=entry,
@@ -1288,14 +1293,20 @@ def tokenize_reference_split(
         )
         metrics, fp = analyze_tokens_and_fingerprint(tokens, tokenizer)
         tokens_u16 = np.asarray(tokens, dtype=np.uint16)
-        length_tok = tokenizer.duration_ms_to_length_token(float(metrics.token_duration_ms))
+        length_bucket = (
+            tokenizer.token_to_name(
+                tokenizer.duration_ms_to_length_token(float(metrics.token_duration_ms))
+            )
+            if tokenizer.has_length_tokens
+            else "LENGTH_UNSPEC"
+        )
         pieces.append(
             TokenizedPiece(
                 entry=entry,
                 tokens=tokens_u16,
                 metrics=metrics,
                 exact_hash=fp.exact_hash,
-                length_bucket=tokenizer.token_to_name(length_tok),
+                length_bucket=length_bucket,
             )
         )
         fingerprints.append(fp)

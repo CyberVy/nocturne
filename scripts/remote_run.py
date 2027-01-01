@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -560,7 +561,16 @@ def _wait_remote_task(rexec_bin: str, task_id: str, *, poll_sec: int = 15) -> No
             )
             if logs.stdout.strip():
                 print(logs.stdout.strip(), flush=True)
-            if exit_line and not exit_line.rstrip().endswith("0"):
+            exit_code: int | None = None
+            if exit_line:
+                match = re.search(r"-?\d+", exit_line)
+                if match is not None:
+                    exit_code = int(match.group(0))
+            elif "exited" in low_status:
+                match = re.search(r"exited\s*\(\s*(-?\d+)\s*\)", low_status)
+                if match is not None:
+                    exit_code = int(match.group(1))
+            if exit_code is not None and exit_code != 0:
                 raise RuntimeError(f"Remote task {task_id} failed ({status_line}, {exit_line})")
             return
 
@@ -576,7 +586,18 @@ def cmd_sample(args: argparse.Namespace) -> int:
     out_rel = args.output_dir.strip("/")
     remote_out_dir = f"{remote_dir}/{out_rel}"
 
-    styles = [s.strip() for s in args.style.split(",") if s.strip()]
+    extra_gen_tokens = shlex.split(args.extra_gen_args) if args.extra_gen_args else []
+    is_multi_style_spec = any(ch in args.style for ch in (":", "=", ";")) or any(
+        tok == "--style-curve"
+        or tok.startswith("--style-curve=")
+        or tok == "--style-blend"
+        or tok.startswith("--style-blend=")
+        for tok in extra_gen_tokens
+    )
+    if is_multi_style_spec:
+        styles = [args.style.strip()] if args.style.strip() else []
+    else:
+        styles = [s.strip() for s in args.style.split(",") if s.strip()]
     if not styles:
         raise RuntimeError("--style must specify at least one composer/style name")
 
@@ -594,7 +615,7 @@ def cmd_sample(args: argparse.Namespace) -> int:
 
     length_tag = args.length or "unspec"
     for idx, style in enumerate(styles):
-        safe_style = style.lower().replace(" ", "_")
+        safe_style = re.sub(r"[^a-z0-9._-]+", "_", style.lower()).strip("_") or "style"
         out_file = f"{out_rel}/{safe_style}_{length_tag}.mid"
         gen_cmd = [
             "python3",
@@ -630,8 +651,8 @@ def cmd_sample(args: argparse.Namespace) -> int:
             gen_cmd.extend(["--seed", str(args.seed + idx)])
         if args.max_new_tokens is not None:
             gen_cmd.extend(["--max-new-tokens", str(args.max_new_tokens)])
-        if args.extra_gen_args:
-            gen_cmd.extend(shlex.split(args.extra_gen_args))
+        if extra_gen_tokens:
+            gen_cmd.extend(extra_gen_tokens)
 
         gen_shell = " ".join(shlex.quote(tok) for tok in gen_cmd)
         if args.max_new_tokens is None:
@@ -967,15 +988,17 @@ def _build_remote_pipeline_script(args: argparse.Namespace, remote_dir: str) -> 
         if args.gpus is None:
             lines.extend(
                 [
+                    f"TRAIN_ARGS=({train_args_shell})",
                     'GPU_COUNT=$(python3 -c "import torch; print(torch.cuda.device_count() if torch.cuda.is_available() else 0)")',
                     'if [ "$GPU_COUNT" -gt 1 ]; then',
-                    f'  TRAIN_CMD="torchrun --standalone --nproc_per_node=$GPU_COUNT {train_args_shell}"',
+                    '  TRAIN_CMD=(torchrun --standalone --nproc_per_node="$GPU_COUNT" "${TRAIN_ARGS[@]}")',
                     "else",
-                    f'  TRAIN_CMD="python3 {train_args_shell}"',
+                    '  TRAIN_CMD=(python3 "${TRAIN_ARGS[@]}")',
                     "fi",
-                    f'printf \'%s\\n\' "$TRAIN_CMD" > {cmd_record}',
-                    'echo "[train] Launching (gpus=$GPU_COUNT): $TRAIN_CMD"',
-                    f'eval "$TRAIN_CMD" 2>&1 | tee -a {log_path}',
+                    f"printf '%q ' \"${{TRAIN_CMD[@]}}\" > {cmd_record}",
+                    f"printf '\\n' >> {cmd_record}",
+                    'printf \'[train] Launching (gpus=%s): %s\\n\' "$GPU_COUNT" "${TRAIN_CMD[*]}"',
+                    f'"${{TRAIN_CMD[@]}}" 2>&1 | tee -a {log_path}',
                 ]
             )
         else:
@@ -988,7 +1011,7 @@ def _build_remote_pipeline_script(args: argparse.Namespace, remote_dir: str) -> 
             lines.extend(
                 [
                     f"printf '%s\\n' {shlex.quote(full_train_cmd)} > {cmd_record}",
-                    f'echo "[train] Launching: {full_train_cmd}"',
+                    f"printf '[train] Launching: %s\\n' {shlex.quote(full_train_cmd)}",
                     f"{full_train_cmd} 2>&1 | tee -a {log_path}",
                 ]
             )

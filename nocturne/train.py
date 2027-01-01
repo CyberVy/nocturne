@@ -677,6 +677,7 @@ def train(
     model_config: ModelConfig | None = None,
     resume_from: str | Path | None = None,
     init_from: str | Path | None = None,
+    dropout_override: float | None = None,
 ) -> TrainResult:
     """Run mixed-precision causal LM training with optional PyTorch DDP and atomic checkpoints."""
     if resume_from is not None and init_from is not None:
@@ -691,6 +692,7 @@ def train(
             model_config=model_config,
             resume_from=resume_from,
             init_from=init_from,
+            dropout_override=dropout_override,
         )
     finally:
         if owns_process_group and dist.is_initialized():
@@ -705,6 +707,7 @@ def _train_loop(
     model_config: ModelConfig | None = None,
     resume_from: str | Path | None = None,
     init_from: str | Path | None = None,
+    dropout_override: float | None = None,
 ) -> TrainResult:
     autocast_dtype, use_scaler = resolve_precision(train_config.precision, device)
     _seed_everything(train_config.seed + dist_ctx.rank)
@@ -844,16 +847,22 @@ def _train_loop(
             if train_config.rope_theta is None
             else float(train_config.rope_theta)
         )
+        target_dropout = (
+            float(dropout_override)
+            if dropout_override is not None
+            else (model_config.dropout if model_config is not None else ckpt_model_cfg.dropout)
+        )
         resolved_model_config = replace(
             ckpt_model_cfg,
             vocab_size=vocab_size,
             max_seq_len=target_max_seq_len,
             rope_theta=target_rope_theta,
+            dropout=target_dropout,
             gradient_checkpointing=train_config.gradient_checkpointing,
         )
         if model_config is not None and replace(
-            model_config, gradient_checkpointing=False
-        ) != replace(resolved_model_config, gradient_checkpointing=False):
+            model_config, gradient_checkpointing=False, dropout=0.0
+        ) != replace(resolved_model_config, gradient_checkpointing=False, dropout=0.0):
             raise ValueError("Explicit model_config does not match init checkpoint model_config")
     elif model_config is not None:
         resolved_model_config = model_config
@@ -1203,13 +1212,15 @@ def _train_loop(
                                 scaled_loss = logits.sum() * 0.0
                             else:
                                 scaled_loss = loss * (valid_tokens / ref_step_tokens)
+                        elif valid_tokens == 0:
+                            scaled_loss = logits.sum() * 0.0
                         else:
                             scaled_loss = loss / train_config.grad_accum_steps
 
                     if use_bucketed:
                         if valid_tokens > 0:
                             step_loss_sum += float(loss.item()) * valid_tokens
-                    else:
+                    elif valid_tokens > 0:
                         accum_loss += float(loss.item()) / train_config.grad_accum_steps
                     scaler.scale(scaled_loss).backward()
 

@@ -103,8 +103,12 @@ def download_maestro(
     archive_path = base / MAESTRO_ARCHIVE_NAME
     need_download = force or not archive_path.is_file() or not zipfile.is_zipfile(archive_path)
     if need_download:
-        if force and archive_path.is_file():
-            archive_path.unlink()
+        if force:
+            if archive_path.is_file():
+                archive_path.unlink()
+            part_path = archive_path.with_suffix(archive_path.suffix + ".part")
+            if part_path.is_file():
+                part_path.unlink()
         _download_with_resume(url, archive_path)
 
     _safe_extract_zip(archive_path, base)

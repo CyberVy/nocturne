@@ -666,6 +666,8 @@ class PianoSequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         included = 0
         for seq_idx in range(num_sequences):
             seq_len = int(offsets[seq_idx + 1] - offsets[seq_idx])
+            if seq_len == 0:
+                continue
             if self.max_piece_tokens is not None and seq_len > self.max_piece_tokens:
                 continue
             included += 1

@@ -49,6 +49,18 @@ def _import_hf() -> tuple[Any, Any, type[BaseException]]:
     return HfApi, hf_hub_download, HfHubHTTPError
 
 
+def _is_hf_not_found(exc: BaseException) -> bool:
+    """Return True only when an HF Hub exception explicitly indicates a missing entry/repo (404)."""
+    response = getattr(exc, "response", None)
+    if getattr(response, "status_code", None) == 404:
+        return True
+    return type(exc).__name__ in {
+        "EntryNotFoundError",
+        "RemoteEntryNotFoundError",
+        "RepositoryNotFoundError",
+    }
+
+
 def _resolve_token(explicit: str | None = None) -> str | None:
     if explicit:
         return explicit.strip()
@@ -284,10 +296,14 @@ def cmd_pull_data(args: argparse.Namespace) -> int:
                         cache_dir=tmp_cache,
                     )
                 )
-            except (hf_http_error, OSError) as exc:
-                if filename in OPTIONAL_DATA_FILES:
+            except hf_http_error as exc:
+                if filename in OPTIONAL_DATA_FILES and _is_hf_not_found(exc):
                     print(f"  [skip] {filename} (optional, not found in repo)", flush=True)
                     continue
+                raise RuntimeError(
+                    f"Failed downloading {remote_rel} from {args.repo}: {exc}"
+                ) from exc
+            except OSError as exc:
                 raise RuntimeError(
                     f"Failed downloading {remote_rel} from {args.repo}: {exc}"
                 ) from exc
@@ -388,9 +404,17 @@ def cmd_pull_ckpt(args: argparse.Namespace) -> int:
                         cache_dir=tmp_cache,
                     )
                 )
-            except (hf_http_error, OSError) as exc:
-                print(f"  [skip] {filename} (not available in repo: {exc})", flush=True)
-                continue
+            except hf_http_error as exc:
+                if _is_hf_not_found(exc):
+                    print(f"  [skip] {filename} (not available in repo)", flush=True)
+                    continue
+                raise RuntimeError(
+                    f"Failed downloading {remote_rel} from {args.repo}: {exc}"
+                ) from exc
+            except OSError as exc:
+                raise RuntimeError(
+                    f"Failed downloading {remote_rel} from {args.repo}: {exc}"
+                ) from exc
             _materialize_file(cached, dest_file, move_source=True)
             print(f"  [ok]   {filename} ({dest_file.stat().st_size / 1e6:.2f} MB)", flush=True)
             pulled += 1

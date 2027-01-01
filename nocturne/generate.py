@@ -1269,6 +1269,11 @@ def generate_tokens(
     cfg = config or GenerationConfig()
     active_tokenizer = tokenizer if tokenizer is not None else PianoTokenizer()
     vocab_size = model.config.vocab_size
+    if active_tokenizer.vocab_size != vocab_size:
+        raise ValueError(
+            f"Tokenizer vocab_size ({active_tokenizer.vocab_size}) does not match "
+            f"model vocab_size ({vocab_size}); pass the checkpoint's PianoTokenizer explicitly"
+        )
     if cfg.pad_token_id >= vocab_size:
         raise ValueError(f"pad_token_id ({cfg.pad_token_id}) must be < vocab_size ({vocab_size})")
     if cfg.eos_token_id >= vocab_size:

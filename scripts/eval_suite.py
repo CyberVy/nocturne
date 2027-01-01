@@ -21,6 +21,7 @@ from nocturne.render import (
     find_default_soundfont,
     render_midi_to_wav,
 )
+from nocturne.tokenizer import resolve_length_name
 
 
 @dataclass(frozen=True)
@@ -216,7 +217,11 @@ def _run_gpu_worker(
 
 
 def _bucket_adherence(length_bucket: str, duration_sec: float) -> bool | None:
-    bounds = LENGTH_BUCKET_BOUNDS_SEC.get(length_bucket)
+    try:
+        canonical = resolve_length_name(length_bucket).lower().removeprefix("length_")
+    except ValueError:
+        canonical = length_bucket.strip().lower()
+    bounds = LENGTH_BUCKET_BOUNDS_SEC.get(canonical)
     if bounds is None:
         return None
     low, high = bounds
@@ -425,11 +430,20 @@ def main(argv: list[str] | None = None) -> int:
                 in_bucket = _bucket_adherence(bucket, item.duration_sec)
                 row["in_target_bucket"] = in_bucket
                 stats = bucket_stats.setdefault(
-                    bucket, {"total": 0, "eos": 0, "in_bucket": 0, "durations_sec": []}
+                    bucket,
+                    {
+                        "total": 0,
+                        "tracked_stop": 0,
+                        "eos": 0,
+                        "in_bucket": 0,
+                        "durations_sec": [],
+                    },
                 )
                 stats["total"] += 1
-                if stop == "EOS":
-                    stats["eos"] += 1
+                if stop in ("EOS", "cutoff"):
+                    stats["tracked_stop"] += 1
+                    if stop == "EOS":
+                        stats["eos"] += 1
                 if in_bucket:
                     stats["in_bucket"] += 1
                 stats["durations_sec"].append(round(item.duration_sec, 1))
