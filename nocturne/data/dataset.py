@@ -146,6 +146,23 @@ def write_split_shard(
                     f"Sequence {seq_idx} contains token out of range [0, {vocab_size}): "
                     f"min={min_tok}, max={max_tok}"
                 )
+            has_prefix = (arr >= tokenizer.style_offset) & (arr < tokenizer.note_on_offset)
+            if tokenizer.has_length_tokens:
+                has_prefix |= (arr >= tokenizer.length_offset) & (
+                    arr < tokenizer.length_offset + tokenizer.config.num_lengths
+                )
+            if tokenizer.has_profile_tokens:
+                has_prefix |= (arr >= tokenizer.profile_offset) & (
+                    arr < tokenizer.profile_offset + tokenizer.config.num_profile_tokens
+                )
+            if bool(has_prefix.any()):
+                bad_idx = int(np.flatnonzero(has_prefix)[0])
+                bad_tok = int(arr[bad_idx])
+                raise ValueError(
+                    f"Sequence {seq_idx} contains prefix control token "
+                    f"{tokenizer.token_to_name(bad_tok)} ({bad_tok}) at index {bad_idx}; "
+                    "shard sequences must not include style/length/profile prefixes"
+                )
         arrays.append(arr.astype(np.uint16, copy=False))
         lengths.append(int(arr.size))
 

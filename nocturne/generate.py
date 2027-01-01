@@ -641,7 +641,7 @@ def encode_prompt_midi(
     """Encode a seed MIDI file into prompt tokens (``[BOS, events...]``, without style or EOS)."""
     if max_tokens is not None and max_tokens < 1:
         raise ValueError(f"max_tokens must be >= 1 when set, got {max_tokens}")
-    tokens = tokenizer.encode_midi_file(midi_path, add_bos=True, add_eos=False, style=None)
+    tokens = tokenizer.encode_midi_file(midi_path, add_bos=True, add_eos=False)
     if max_tokens is not None:
         tokens = tokens[:max_tokens]
     return tokens

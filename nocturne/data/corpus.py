@@ -1077,7 +1077,6 @@ def _run_worker_task(task: tuple[int, str]) -> _WorkerOutput:
             midi_path_str,
             add_bos=True,
             add_eos=True,
-            style=None,
         )
     except Exception:
         if state.fail_on_parse_error:
@@ -1286,7 +1285,6 @@ def tokenize_reference_split(
             entry.midi_path,
             add_bos=True,
             add_eos=True,
-            style=None,
         )
         metrics, fp = analyze_tokens_and_fingerprint(tokens, tokenizer)
         tokens_u16 = np.asarray(tokens, dtype=np.uint16)

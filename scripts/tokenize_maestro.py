@@ -47,7 +47,6 @@ def tokenize_maestro(
                     track.midi_path,
                     add_bos=True,
                     add_eos=True,
-                    style=None,
                 )
             )
             styles.append(active_tokenizer.composer_to_style_token(track.canonical_composer))

@@ -1123,15 +1123,13 @@ class PianoTokenizer:
         midi: mido.MidiFile,
         add_bos: bool = True,
         add_eos: bool = True,
-        style: str | None = None,
     ) -> list[int]:
         """Convert an in-memory mido.MidiFile into a deterministic v3 token ID sequence.
 
         Notes are paired from MIDI note-on/note-off intervals into canonical
         ``(optional TIME_SHIFT, optional VELOCITY, NOTE_ON, DURATION)`` events.
-        When ``style`` is provided, its style token is emitted immediately after BOS
-        (or at index 0 when ``add_bos=False``); when ``style`` is ``None``, no style
-        token is emitted so datasets can inject or drop style prefixes dynamically.
+        Static conditioning prefixes (style, length, profile) are never emitted
+        here; datasets and generation inject them before BOS.
         """
         pedal_events: list[tuple[int, int, int]] = []
         note_events: list[tuple[int, int, int, int, int]] = []
@@ -1215,8 +1213,6 @@ class PianoTokenizer:
         timeline.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
 
         tokens: list[int] = [self.bos_id] if add_bos else []
-        if style is not None:
-            tokens.append(self.composer_to_style_token(style))
 
         last_event_step = 0
         emitted_ms = 0
@@ -1261,11 +1257,10 @@ class PianoTokenizer:
         midi_path: str | Path,
         add_bos: bool = True,
         add_eos: bool = True,
-        style: str | None = None,
     ) -> list[int]:
         """Load a MIDI file from disk and encode it to v3 token IDs."""
         midi = mido.MidiFile(str(midi_path))
-        return self.encode_midi(midi, add_bos=add_bos, add_eos=add_eos, style=style)
+        return self.encode_midi(midi, add_bos=add_bos, add_eos=add_eos)
 
     def decode_to_midi(self, token_ids: Sequence[int]) -> mido.MidiFile:
         """Decode a v3 token ID sequence into a playable Acoustic Grand Piano MidiFile.
