@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -62,6 +62,19 @@ DEFAULT_KS_MIN_NOTES = 4
 DEFAULT_KS_MAX_NOTE_WEIGHT_SEC = 1.5
 DEFAULT_TIMELINE_SEGMENT_SEC = 30.0
 DEFAULT_ONSET_CLUSTER_SEC = 0.040
+ONSET_CLUSTER_EPS_SEC = 1e-9
+
+# Macro 3-segment energy arc constants calibrated on 26,243 complete v3 corpus pieces
+# (<= 16384 tokens, >= 60s): E = 0.5 * z(Vel) + 0.5 * z(log1p(Dens)).
+ENERGY_ARC_NAMES: tuple[str, ...] = ("STEADY", "ARCH", "BUILD", "FADE", "U_SHAPE")
+ARC_MIN_NOTES = 30
+ARC_MIN_SPAN_SEC = 30.0
+ARC_VEL_MEAN = 60.71
+ARC_VEL_STD = 11.39
+ARC_LOG_DENS_MEAN = 2.073
+ARC_LOG_DENS_STD = 0.443
+ARC_STEADY_THRESHOLD = 0.216
+ARC_MARGIN_THRESHOLD = 0.075
 
 # Precomputed zero-mean unit-norm Krumhansl-Schmuckler key template matrix (24 x 12).
 _KS_KEY_LABELS: tuple[str, ...] = tuple(
@@ -96,7 +109,7 @@ class MetricThresholds:
     """Thresholds controlling degenerate silence-loop and repetition flags.
 
     - ``silence_loop_flag`` triggers when ``note_count == 0``,
-      ``max_consecutive_silence_sec >= silence_loop_max_gap_sec``, or
+      ``max_internal_silence_sec >= silence_loop_max_gap_sec``, or
       ``silence_ratio >= silence_loop_ratio``.
     - ``repeated_pattern_flag`` triggers when the longest consecutive identical
       pitch run is ``>= repeated_same_pitch_run``, or when
@@ -147,14 +160,20 @@ class MidiMetrics:
     - ``silence_ratio`` is the fraction of ``duration_sec`` with zero active
       sounding notes (including leading, internal, and trailing silence).
     - ``max_consecutive_silence_sec`` is the longest contiguous silent span
-      (including leading and trailing silence).
+      (including leading and trailing silence), whereas
+      ``max_internal_silence_sec`` measures only silent gaps bounded by note
+      events on both sides so natural trailing fadeouts do not trigger
+      ``silence_loop_flag``.
     - ``mean_polyphony`` is the time-weighted average number of simultaneously
       active distinct pitches over non-silent (sounding) duration so chordal
       density is not distorted by pauses.
-    - ``onset_count``, ``onset_rate``, and ``mean_chord_size`` group note-on
-      events occurring within ``DEFAULT_ONSET_CLUSTER_SEC`` (40 ms) into a
-      single rhythmic onset so slow block-chord passages are distinguished
-      from fast melodic or arpeggiated passages with similar ``note_density``.
+    - ``onset_count``, ``onset_rate``, ``mean_chord_size``,
+      ``multi_onset_ratio``, ``chord_ge3_ratio``, ``top_voice_vel_lead``, and
+      ``top_voice_repeat_ratio`` group note-on events occurring within
+      ``DEFAULT_ONSET_CLUSTER_SEC`` (40 ms) into rhythmic onset clusters.
+    - ``energy_arc`` and ``energy_segments`` classify 3-segment (open/mid/end)
+      standardized composite energy ``0.5 * z(Vel) + 0.5 * z(log1p(Dens))``
+      into ``STEADY | ARCH | BUILD | FADE | U_SHAPE``.
     """
 
     name: str
@@ -179,9 +198,31 @@ class MidiMetrics:
     onset_count: int = 0
     onset_rate: float = 0.0
     mean_chord_size: float = 0.0
+    multi_onset_ratio: float = 0.0
+    chord_ge3_ratio: float = 0.0
+    top_voice_vel_lead: float | None = None
+    top_voice_repeat_ratio: float = 0.0
+    mean_velocity: float = 0.0
+    velocity_std: float = 0.0
+    mean_pitch: float = 0.0
+    max_internal_silence_sec: float = 0.0
+    energy_arc: str | None = None
+    energy_segments: tuple[float, float, float] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+@dataclass(frozen=True)
+class OnsetVoicingStats:
+    """Cluster-level rhythmic, chordal, and top-voice voicing statistics."""
+
+    onset_count: int
+    mean_chord_size: float
+    multi_onset_ratio: float
+    chord_ge3_ratio: float
+    top_voice_vel_lead: float | None
+    top_voice_repeat_ratio: float
 
 
 @dataclass(frozen=True)
@@ -236,6 +277,15 @@ class BatchMidiSummary:
     silence_loop_rate: float
     mean_onset_rate: float = 0.0
     mean_chord_size: float = 0.0
+    mean_multi_onset_ratio: float = 0.0
+    mean_chord_ge3_ratio: float = 0.0
+    mean_top_voice_vel_lead: float | None = None
+    mean_top_voice_repeat_ratio: float = 0.0
+    mean_velocity: float = 0.0
+    mean_velocity_std: float = 0.0
+    mean_pitch: float = 0.0
+    max_internal_silence_sec: float = 0.0
+    arc_counts: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -315,25 +365,163 @@ def _repeated_ngram_ratio(pitches: Sequence[int], ngram_size: int) -> float:
     return 1.0 - (unique_ngrams / float(total_ngrams))
 
 
-def _compute_onset_stats(
+def compute_onset_and_voicing_stats(
     onset_times: Sequence[float],
+    pitches: Sequence[int],
+    velocities: Sequence[int | float],
     *,
     cluster_sec: float = DEFAULT_ONSET_CLUSTER_SEC,
-) -> tuple[int, float]:
-    """Group simultaneous note-ons within ``cluster_sec`` into rhythmic onset events.
+) -> OnsetVoicingStats:
+    """Group note-ons within ``cluster_sec`` and compute chordal & top-voice voicing metrics.
 
-    Returns ``(onset_count, mean_chord_size)`` where ``mean_chord_size`` is the
-    average number of notes struck per onset event.
+    Expects time-ordered parallel arrays ``(onset_times, pitches, velocities)``.
+    Shared pure core usable by both MIDI analysis and future token-stream labeling.
     """
-    if not onset_times:
-        return 0, 0.0
+    n = len(onset_times)
+    if n == 0:
+        return OnsetVoicingStats(
+            onset_count=0,
+            mean_chord_size=0.0,
+            multi_onset_ratio=0.0,
+            chord_ge3_ratio=0.0,
+            top_voice_vel_lead=None,
+            top_voice_repeat_ratio=0.0,
+        )
+    if len(pitches) != n or len(velocities) != n:
+        raise ValueError("onset_times, pitches, and velocities must have identical length")
+
+    cutoff = cluster_sec + ONSET_CLUSTER_EPS_SEC
     onset_count = 0
-    cluster_start = -math.inf
-    for onset_sec in onset_times:
-        if onset_sec - cluster_start > cluster_sec:
-            onset_count += 1
-            cluster_start = onset_sec
-    return onset_count, len(onset_times) / float(onset_count)
+    chord_ge2_count = 0
+    chord_ge3_count = 0
+    lead_sum = 0.0
+    top_pitches: list[int] = []
+
+    cluster_start = onset_times[0]
+    cl_start_idx = 0
+
+    def _finalize_cluster(start_idx: int, end_idx: int) -> None:
+        nonlocal onset_count, chord_ge2_count, chord_ge3_count, lead_sum
+        onset_count += 1
+        max_p = pitches[start_idx]
+        min_p = max_p
+        distinct_pitches: set[int] = {max_p}
+        for j in range(start_idx + 1, end_idx):
+            p = pitches[j]
+            if p > max_p:
+                max_p = p
+            if p < min_p:
+                min_p = p
+            distinct_pitches.add(p)
+        top_pitches.append(max_p)
+        num_distinct = len(distinct_pitches)
+        if num_distinct >= 2:
+            chord_ge2_count += 1
+            if num_distinct >= 3:
+                chord_ge3_count += 1
+            top_sum = 0.0
+            top_cnt = 0
+            low_sum = 0.0
+            low_cnt = 0
+            for j in range(start_idx, end_idx):
+                if pitches[j] == max_p:
+                    top_sum += float(velocities[j])
+                    top_cnt += 1
+                else:
+                    low_sum += float(velocities[j])
+                    low_cnt += 1
+            lead_sum += (top_sum / top_cnt) - (low_sum / low_cnt)
+
+    for i in range(1, n):
+        if onset_times[i] - cluster_start > cutoff:
+            _finalize_cluster(cl_start_idx, i)
+            cluster_start = onset_times[i]
+            cl_start_idx = i
+    _finalize_cluster(cl_start_idx, n)
+
+    if len(top_pitches) >= 2:
+        repeats = sum(
+            1 for i in range(1, len(top_pitches)) if top_pitches[i] == top_pitches[i - 1]
+        )
+        top_voice_repeat_ratio = repeats / float(len(top_pitches) - 1)
+    else:
+        top_voice_repeat_ratio = 0.0
+
+    return OnsetVoicingStats(
+        onset_count=onset_count,
+        mean_chord_size=n / float(onset_count),
+        multi_onset_ratio=chord_ge2_count / float(onset_count),
+        chord_ge3_ratio=chord_ge3_count / float(onset_count),
+        top_voice_vel_lead=(lead_sum / float(chord_ge2_count)) if chord_ge2_count > 0 else None,
+        top_voice_repeat_ratio=top_voice_repeat_ratio,
+    )
+
+
+def compute_energy_arc(
+    onset_times: Sequence[float],
+    velocities: Sequence[int | float],
+) -> tuple[str | None, tuple[float, float, float] | None]:
+    """Classify a sequence's 3-segment macro energy contour into a canonical arc archetype.
+
+    Splits the sounding span ``[first_onset, last_onset]`` into 3 equal thirds and
+    evaluates ``E = 0.5 * z(Vel) + 0.5 * z(log1p(Dens))`` using corpus-calibrated
+    constants so absolute amplitude is preserved across pieces.
+    """
+    n = len(onset_times)
+    if n < ARC_MIN_NOTES:
+        return None, None
+    if len(velocities) != n:
+        raise ValueError("onset_times and velocities must have identical length")
+
+    t0 = float(onset_times[0])
+    t1 = float(onset_times[-1])
+    span = t1 - t0
+    if span < ARC_MIN_SPAN_SEC:
+        return None, None
+
+    seg_sec = span / 3.0
+    b1 = t0 + seg_sec
+    b2 = t0 + 2.0 * seg_sec
+
+    seg_vel_sums = [0.0, 0.0, 0.0]
+    seg_counts = [0, 0, 0]
+    total_vel = 0.0
+    for t_sec, vel in zip(onset_times, velocities, strict=True):
+        v = float(vel)
+        total_vel += v
+        if t_sec < b1:
+            seg_idx = 0
+        elif t_sec < b2:
+            seg_idx = 1
+        else:
+            seg_idx = 2
+        seg_vel_sums[seg_idx] += v
+        seg_counts[seg_idx] += 1
+
+    fallback_vel = total_vel / float(n)
+    energies: list[float] = []
+    for idx in range(3):
+        cnt = seg_counts[idx]
+        mean_v = seg_vel_sums[idx] / float(cnt) if cnt > 0 else fallback_vel
+        dens = cnt / seg_sec
+        z_vel = (mean_v - ARC_VEL_MEAN) / ARC_VEL_STD
+        z_dens = (math.log1p(dens) - ARC_LOG_DENS_MEAN) / ARC_LOG_DENS_STD
+        energies.append(0.5 * z_vel + 0.5 * z_dens)
+
+    e0, e1, e2 = energies
+    e_range = max(energies) - min(energies)
+    if e_range < ARC_STEADY_THRESHOLD:
+        arc = "STEADY"
+    elif (e1 - e0) >= ARC_MARGIN_THRESHOLD and (e1 - e2) >= ARC_MARGIN_THRESHOLD:
+        arc = "ARCH"
+    elif (e0 - e1) >= ARC_MARGIN_THRESHOLD and (e2 - e1) >= ARC_MARGIN_THRESHOLD:
+        arc = "U_SHAPE"
+    elif e2 >= e0:
+        arc = "BUILD"
+    else:
+        arc = "FADE"
+
+    return arc, (e0, e1, e2)
 
 
 def analyze_midi(
@@ -347,6 +535,7 @@ def analyze_midi(
     cfg = thresholds or MetricThresholds()
 
     note_pitches: list[int] = []
+    note_velocities: list[int] = []
     note_onset_times: list[float] = []
     note_events: list[_NoteEvent] = []
     active_note_starts: dict[int, list[tuple[float, int]]] = {}
@@ -357,6 +546,8 @@ def analyze_midi(
     sounding_duration_sec = 0.0
     current_silence_sec = 0.0
     max_consecutive_silence_sec = 0.0
+    max_internal_silence_sec = 0.0
+    seen_first_note = False
     polyphony_time_integral = 0.0
     max_polyphony = 0
     pedal_event_count = 0
@@ -384,7 +575,11 @@ def analyze_midi(
         if msg.type == "note_on" and msg.velocity > 0:
             pitch = int(msg.note)
             velocity = int(msg.velocity)
+            if seen_first_note:
+                max_internal_silence_sec = max(max_internal_silence_sec, current_silence_sec)
+            seen_first_note = True
             note_pitches.append(pitch)
+            note_velocities.append(velocity)
             note_onset_times.append(total_duration_sec)
             active_note_starts.setdefault(pitch, []).append((total_duration_sec, velocity))
             active_note_counts[pitch] = active_note_counts.get(pitch, 0) + 1
@@ -425,8 +620,11 @@ def analyze_midi(
 
     note_count = len(note_pitches)
     note_density = note_count / total_duration_sec if total_duration_sec > 0.0 else 0.0
-    onset_count, mean_chord_size = _compute_onset_stats(note_onset_times)
-    onset_rate = onset_count / total_duration_sec if total_duration_sec > 0.0 else 0.0
+    onset_stats = compute_onset_and_voicing_stats(
+        note_onset_times, note_pitches, note_velocities
+    )
+    onset_rate = onset_stats.onset_count / total_duration_sec if total_duration_sec > 0.0 else 0.0
+    energy_arc, energy_segments = compute_energy_arc(note_onset_times, note_velocities)
     if total_duration_sec > 0.0:
         silence_ratio = min(1.0, max(0.0, silent_duration_sec / total_duration_sec))
     else:
@@ -436,10 +634,17 @@ def analyze_midi(
         min_pitch: int | None = min(note_pitches)
         max_pitch: int | None = max(note_pitches)
         pitch_range = max_pitch - min_pitch
+        mean_pitch = sum(note_pitches) / float(note_count)
+        vel_arr = np.asarray(note_velocities, dtype=np.float64)
+        mean_velocity = float(np.mean(vel_arr))
+        velocity_std = float(np.std(vel_arr))
     else:
         min_pitch = None
         max_pitch = None
         pitch_range = 0
+        mean_pitch = 0.0
+        mean_velocity = 0.0
+        velocity_std = 0.0
 
     pitch_class_entropy = _compute_pitch_class_entropy(note_pitches)
     estimated_key, key_correlation = _estimate_key_from_notes(note_events)
@@ -450,7 +655,7 @@ def analyze_midi(
 
     silence_loop_flag = (
         note_count == 0
-        or max_consecutive_silence_sec >= cfg.silence_loop_max_gap_sec
+        or max_internal_silence_sec >= cfg.silence_loop_max_gap_sec
         or silence_ratio >= cfg.silence_loop_ratio
     )
 
@@ -485,9 +690,19 @@ def analyze_midi(
         silence_loop_flag=silence_loop_flag,
         estimated_key=estimated_key,
         key_correlation=key_correlation,
-        onset_count=onset_count,
+        onset_count=onset_stats.onset_count,
         onset_rate=onset_rate,
-        mean_chord_size=mean_chord_size,
+        mean_chord_size=onset_stats.mean_chord_size,
+        multi_onset_ratio=onset_stats.multi_onset_ratio,
+        chord_ge3_ratio=onset_stats.chord_ge3_ratio,
+        top_voice_vel_lead=onset_stats.top_voice_vel_lead,
+        top_voice_repeat_ratio=onset_stats.top_voice_repeat_ratio,
+        mean_velocity=mean_velocity,
+        velocity_std=velocity_std,
+        mean_pitch=mean_pitch,
+        max_internal_silence_sec=max_internal_silence_sec,
+        energy_arc=energy_arc,
+        energy_segments=energy_segments,
     )
 
 
@@ -657,6 +872,13 @@ def summarize_midi_metrics(metrics: Sequence[MidiMetrics]) -> BatchMidiSummary:
     total_duration_sec = sum(item.duration_sec for item in metrics)
     repeated_count = sum(1 for item in metrics if item.repeated_pattern_flag)
     silence_count = sum(1 for item in metrics if item.silence_loop_flag)
+    valid_leads = [
+        item.top_voice_vel_lead for item in metrics if item.top_voice_vel_lead is not None
+    ]
+    arc_counts: dict[str, int] = {}
+    for item in metrics:
+        if item.energy_arc is not None:
+            arc_counts[item.energy_arc] = arc_counts.get(item.energy_arc, 0) + 1
 
     return BatchMidiSummary(
         file_count=count,
@@ -678,6 +900,17 @@ def summarize_midi_metrics(metrics: Sequence[MidiMetrics]) -> BatchMidiSummary:
         silence_loop_rate=silence_count / count,
         mean_onset_rate=sum(item.onset_rate for item in metrics) / count,
         mean_chord_size=sum(item.mean_chord_size for item in metrics) / count,
+        mean_multi_onset_ratio=sum(item.multi_onset_ratio for item in metrics) / count,
+        mean_chord_ge3_ratio=sum(item.chord_ge3_ratio for item in metrics) / count,
+        mean_top_voice_vel_lead=(
+            sum(valid_leads) / len(valid_leads) if valid_leads else None
+        ),
+        mean_top_voice_repeat_ratio=sum(item.top_voice_repeat_ratio for item in metrics) / count,
+        mean_velocity=sum(item.mean_velocity for item in metrics) / count,
+        mean_velocity_std=sum(item.velocity_std for item in metrics) / count,
+        mean_pitch=sum(item.mean_pitch for item in metrics) / count,
+        max_internal_silence_sec=max(item.max_internal_silence_sec for item in metrics),
+        arc_counts=arc_counts,
     )
 
 
@@ -755,6 +988,25 @@ def _format_key(estimated_key: str | None, correlation: float) -> str:
     return f"{estimated_key}({correlation:.2f})"
 
 
+def _format_velocity(mean_vel: float, vel_std: float, note_count: int) -> str:
+    if note_count == 0:
+        return "-"
+    return f"{mean_vel:.0f}±{vel_std:.0f}"
+
+
+def _format_tv_lead(lead: float | None) -> str:
+    if lead is None:
+        return "-"
+    return f"{lead:+.1f}"
+
+
+def _format_arc_summary(arc_counts: dict[str, int]) -> str:
+    if not arc_counts:
+        return "-"
+    top_arc, top_count = max(arc_counts.items(), key=lambda pair: (pair[1], pair[0]))
+    return f"{top_arc}({top_count})"
+
+
 def format_metrics_table(
     metrics: Sequence[MidiMetrics],
     summary: BatchMidiSummary | None = None,
@@ -767,6 +1019,9 @@ def format_metrics_table(
         "Dens",
         "Ons/s",
         "ChSz",
+        "Vel(m±s)",
+        "TVLead",
+        "Arc",
         "Sil%",
         "MaxGap",
         "Pitch(Rng)",
@@ -784,8 +1039,11 @@ def format_metrics_table(
             f"{item.note_density:.2f}",
             f"{item.onset_rate:.2f}",
             f"{item.mean_chord_size:.2f}",
+            _format_velocity(item.mean_velocity, item.velocity_std, item.note_count),
+            _format_tv_lead(item.top_voice_vel_lead),
+            item.energy_arc or "-",
             f"{item.silence_ratio * 100.0:.1f}%",
-            f"{item.max_consecutive_silence_sec:.2f}s",
+            f"{item.max_internal_silence_sec:.2f}s",
             _format_pitch_span(item),
             f"{item.pitch_class_entropy:.2f}",
             _format_key(item.estimated_key, item.key_correlation),
@@ -811,8 +1069,11 @@ def format_metrics_table(
             f"{summary.mean_note_density:.2f}",
             f"{summary.mean_onset_rate:.2f}",
             f"{summary.mean_chord_size:.2f}",
+            _format_velocity(summary.mean_velocity, summary.mean_velocity_std, summary.total_notes),
+            _format_tv_lead(summary.mean_top_voice_vel_lead),
+            _format_arc_summary(summary.arc_counts),
             f"{summary.mean_silence_ratio * 100.0:.1f}%",
-            f"{summary.max_consecutive_silence_sec:.2f}s",
+            f"{summary.max_internal_silence_sec:.2f}s",
             f"avg({summary.mean_pitch_range:.1f})",
             f"{summary.mean_pitch_class_entropy:.2f}",
             mean_r_str,
