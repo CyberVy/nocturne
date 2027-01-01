@@ -1,13 +1,13 @@
-"""Autoregressive MIDI token generation for PianoTransformer (v3 Style + Length + CFG).
+"""Autoregressive MIDI token generation for PianoTransformer (v3 Style + Length + Profile + CFG).
 
 Strictly decoupled from audio rendering: this module loads a PianoTransformer
 checkpoint, encodes optional MIDI prompts, runs autoregressive sampling
-(composer/style and optional static length-bucket prefix conditioning, batched
-Classifier-Free Guidance, incremental KV caching with prefix-preserving
-sliding-window resets, repetition penalty, sequence-level DRY anti-loop penalty,
-consecutive time-shift capping, temperature, top-k, top-p, control-token
-masking, and EOS / target-duration early stopping), and returns token sequences
-ready for MIDI decoding.
+(composer/style, optional static length-bucket, and optional musical profile
+prefix conditioning, batched Classifier-Free Guidance, incremental KV caching
+with prefix-preserving sliding-window resets, repetition penalty, sequence-level
+DRY anti-loop penalty, consecutive time-shift capping, temperature, top-k, top-p,
+control-token masking, and EOS / target-duration early stopping), and returns
+token sequences ready for MIDI decoding.
 """
 
 from __future__ import annotations
@@ -25,6 +25,7 @@ from nocturne.model import KVCache, ModelConfig, PianoTransformer
 from nocturne.tokenizer import (
     EOS_TOKEN_ID,
     PAD_TOKEN_ID,
+    PROFILE_GROUP_ORDER,
     PianoTokenizer,
     TokenizerConfig,
 )
@@ -474,6 +475,12 @@ class GenerationConfig:
     style_curve: str | None = None
     style_blend: str = "poe"
     length: str | None = None
+    pace: str | None = None
+    texture: str | None = None
+    voicing: str | None = None
+    dynamics: str | None = None
+    harmony: str | None = None
+    energy: str | None = None
     target_duration_sec: float | None = None
     cfg_scale: float = 1.0
     cfg_max_tokens: int | None = None
@@ -547,6 +554,17 @@ class GenerationConfig:
             raise ValueError(f"eos_token_id must be >= 0, got {self.eos_token_id}")
         if self.pad_token_id < 0:
             raise ValueError(f"pad_token_id must be >= 0, got {self.pad_token_id}")
+
+    def profile_values(self) -> dict[str, str | None]:
+        """Return mapping of profile group -> configured conditioning value (or None)."""
+        return {
+            "pace": self.pace,
+            "texture": self.texture,
+            "voicing": self.voicing,
+            "dynamics": self.dynamics,
+            "harmony": self.harmony,
+            "energy": self.energy,
+        }
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -1027,7 +1045,7 @@ def _build_context_window(
     tail_start: int,
     prefix_len: int,
 ) -> torch.Tensor:
-    """Return `[prefix_tokens] + sequences[:, tail_start:]` preserving style/length prefixes."""
+    """Return `[prefix_tokens] + sequences[:, tail_start:]` preserving all static prefixes."""
     if tail_start <= prefix_len:
         return sequences
     return torch.cat([sequences[:, :prefix_len], sequences[:, tail_start:]], dim=1)
@@ -1036,14 +1054,37 @@ def _build_context_window(
 def _build_branch_batch(
     base_window: torch.Tensor,
     branch_style_ids: Sequence[int],
+    *,
+    uncond_branch_index: int | None = None,
+    uncond_profile_ids: Sequence[int] = (),
+    profile_slot_start: int = 2,
 ) -> torch.Tensor:
-    """Stack one context window per style branch along dim 0: ``(K * B, T)``."""
+    """Stack one context window per branch along dim 0: ``(num_branches * B, T)``.
+
+    Branch 0 uses ``base_window`` directly. Additional style branches preserve
+    length/profile prefixes and substitute slot 0 with their style token ID.
+    When ``uncond_branch_index`` is set, any configured ``uncond_profile_ids``
+    replace the profile prefix slots starting at ``profile_slot_start`` so CFG
+    drops both style and profile tokens to their unconditional/UNSPEC IDs.
+    """
     if len(branch_style_ids) == 1:
         return base_window
+    uncond_profile_tensor: torch.Tensor | None = (
+        torch.tensor(uncond_profile_ids, dtype=base_window.dtype, device=base_window.device)
+        if uncond_profile_ids
+        else None
+    )
     branches: list[torch.Tensor] = [base_window]
-    for style_id in branch_style_ids[1:]:
+    for branch_idx, style_id in enumerate(branch_style_ids[1:], start=1):
         branch = base_window.clone()
         branch[:, 0] = style_id
+        if (
+            uncond_branch_index is not None
+            and branch_idx == uncond_branch_index
+            and uncond_profile_tensor is not None
+        ):
+            profile_end = profile_slot_start + uncond_profile_tensor.numel()
+            branch[:, profile_slot_start:profile_end] = uncond_profile_tensor
         branches.append(branch)
     return torch.cat(branches, dim=0)
 
@@ -1069,18 +1110,21 @@ def _prepare_prompt_batch(
     *,
     style_token_id: int,
     length_token_id: int | None = None,
+    profile_token_ids: Sequence[int] = (),
     tokenizer: PianoTokenizer,
     num_samples: int,
     vocab_size: int,
     device: torch.device,
 ) -> torch.Tensor:
-    """Normalize prompt tokens into ``[STYLE, (LENGTH,) ...]`` prefix layout."""
+    """Normalize prompt tokens into ``[STYLE, (LENGTH, (PROFILES...,)) ...]`` prefix layout."""
     if num_samples < 1:
         raise ValueError(f"num_samples must be >= 1, got {num_samples}")
 
     prefix_ids = [style_token_id]
     if length_token_id is not None:
         prefix_ids.append(length_token_id)
+    if profile_token_ids:
+        prefix_ids.extend(profile_token_ids)
     if prompt_tokens is None:
         base = torch.tensor([*prefix_ids, tokenizer.bos_id], dtype=torch.long, device=device)
         return base.unsqueeze(0).expand(num_samples, -1).clone()
@@ -1110,6 +1154,17 @@ def _prepare_prompt_batch(
                 raise ValueError(
                     "prompt_tokens must contain at least 1 token after length prefix"
                 )
+        if tokenizer.has_profile_tokens and tokenizer.is_profile_token(int(tensor[0].item())):
+            num_profile_slots = len(PROFILE_GROUP_ORDER)
+            if tensor.numel() <= num_profile_slots or not all(
+                tokenizer.is_profile_token(int(tok))
+                for tok in tensor[:num_profile_slots].tolist()
+            ):
+                raise ValueError(
+                    f"prompt_tokens starting with a profile token must include all "
+                    f"{num_profile_slots} profile tokens followed by at least 1 token"
+                )
+            tensor = tensor[num_profile_slots:]
         body = tensor.unsqueeze(0).expand(num_samples, -1)
     elif tensor.ndim == 2:
         batch_size, prompt_len = tensor.shape
@@ -1154,6 +1209,30 @@ def _prepare_prompt_batch(
                 raise ValueError(
                     "2D prompt_tokens must either all start with a length token or none"
                 )
+
+        if tokenizer.has_profile_tokens:
+            num_profile_slots = len(PROFILE_GROUP_ORDER)
+            prof_start = tokenizer.profile_offset
+            prof_end = prof_start + tokenizer.config.num_profile_tokens
+            prof_first = body[:, 0]
+            starts_with_prof = (prof_first >= prof_start) & (prof_first < prof_end)
+            if bool(starts_with_prof.all().item()):
+                if body.size(1) <= num_profile_slots:
+                    raise ValueError(
+                        "prompt_tokens must contain at least 1 token after profile prefix"
+                    )
+                prof_block = body[:, :num_profile_slots]
+                all_prof = (prof_block >= prof_start) & (prof_block < prof_end)
+                if not bool(all_prof.all().item()):
+                    raise ValueError(
+                        f"2D prompt_tokens starting with a profile token must include all "
+                        f"{num_profile_slots} profile prefix tokens"
+                    )
+                body = body[:, num_profile_slots:]
+            elif bool(starts_with_prof.any().item()):
+                raise ValueError(
+                    "2D prompt_tokens must either all start with profile tokens or none"
+                )
     else:
         raise ValueError(f"Expected 1D or 2D prompt_tokens, got shape {tuple(tensor.shape)}")
 
@@ -1176,15 +1255,16 @@ def generate_tokens(
 ) -> list[list[int]]:
     """Generate one or more v3 MIDI token sequences autoregressively.
 
-    Prefixes every sequence with ``[STYLE, (LENGTH,) BOS, ...]``, supports
-    single-style conditioning, multi-composer static blending (PoE / MoE),
-    time-varying style morphing schedules over real musical seconds, and
-    batched Classifier-Free Guidance (appending a ``STYLE_UNCOND`` branch while
-    preserving ``LENGTH_*``), uses incremental KV caching with prefix-preserving
-    sliding-window resets past ``max_seq_len``, applies CTRL repetition penalty,
-    dual-stream DRY anti-loop penalty, and consecutive time-shift capping, masks
-    PAD/BOS/STYLE/LENGTH control tokens mid-stream, and stops early once every
-    sequence emits ``EOS`` or reaches ``target_duration_sec``.
+    Prefixes every sequence with ``[STYLE, (LENGTH, (PROFILES...,)) BOS, ...]``,
+    supports single-style conditioning, multi-composer static blending (PoE / MoE),
+    time-varying style morphing schedules over real musical seconds, and batched
+    Classifier-Free Guidance (appending an unconditional branch with
+    ``STYLE_UNCOND`` and ``*_UNSPEC`` profile tokens while preserving ``LENGTH_*``),
+    uses incremental KV caching with prefix-preserving sliding-window resets past
+    ``max_seq_len``, applies CTRL repetition penalty, dual-stream DRY anti-loop
+    penalty, and consecutive time-shift capping, masks PAD/BOS/STYLE/LENGTH/PROFILE
+    control tokens mid-stream, and stops early once every sequence emits ``EOS`` or
+    reaches ``target_duration_sec``.
     """
     cfg = config or GenerationConfig()
     active_tokenizer = tokenizer if tokenizer is not None else PianoTokenizer()
@@ -1212,6 +1292,20 @@ def generate_tokens(
             "cannot use length conditioning"
         )
 
+    has_profiles = active_tokenizer.has_profile_tokens
+    if has_profiles and (
+        active_tokenizer.profile_offset + active_tokenizer.config.num_profile_tokens > vocab_size
+    ):
+        raise ValueError(f"Tokenizer profile tokens exceed model vocab_size ({vocab_size})")
+    profile_values = cfg.profile_values()
+    specified_profiles = {group: val for group, val in profile_values.items() if val is not None}
+    if not has_profiles and specified_profiles:
+        flags = ", ".join(f"--{group}" for group in specified_profiles)
+        raise ValueError(
+            "Checkpoint tokenizer does not include musical profile tokens; "
+            f"cannot use profile conditioning ({flags})"
+        )
+
     schedule = (
         style_schedule
         if style_schedule is not None
@@ -1226,9 +1320,6 @@ def generate_tokens(
     style_token_ids = schedule.token_ids
     num_style_branches = len(style_token_ids)
     style_uncond_id = active_tokenizer.style_uncond_id
-    use_cfg = cfg.cfg_scale > 1.0 and not (
-        num_style_branches == 1 and style_token_ids[0] == style_uncond_id
-    )
 
     length_token_id: int | None = None
     if has_lengths:
@@ -1241,12 +1332,26 @@ def generate_tokens(
         else:
             length_token_id = active_tokenizer.length_to_token(None)
 
-    prefix_len = 1 + int(has_lengths)
+    profile_token_ids: tuple[int, ...] = ()
+    uncond_profile_ids: tuple[int, ...] = ()
+    if has_profiles:
+        profile_token_ids = active_tokenizer.profiles_to_tokens(profile_values)
+        uncond_profile_ids = active_tokenizer.profile_unspec_tokens()
+
+    has_active_style_cond = not (
+        num_style_branches == 1 and style_token_ids[0] == style_uncond_id
+    )
+    has_active_profile_cond = has_profiles and (profile_token_ids != uncond_profile_ids)
+    use_cfg = cfg.cfg_scale > 1.0 and (has_active_style_cond or has_active_profile_cond)
+
+    prefix_len = active_tokenizer.prefix_length
+    profile_slot_start = 1 + int(has_lengths)
     resolved_device = next(model.parameters()).device if device is None else resolve_device(device)
     sequences = _prepare_prompt_batch(
         prompt_tokens,
         style_token_id=style_token_ids[0],
         length_token_id=length_token_id,
+        profile_token_ids=profile_token_ids,
         tokenizer=active_tokenizer,
         num_samples=num_samples,
         vocab_size=vocab_size,
@@ -1331,6 +1436,13 @@ def generate_tokens(
                 active_tokenizer.length_offset + active_tokenizer.config.num_lengths,
             )
         )
+    if has_profiles:
+        forbidden_ids.extend(
+            range(
+                active_tokenizer.profile_offset,
+                active_tokenizer.profile_offset + active_tokenizer.config.num_profile_tokens,
+            )
+        )
     base_forbidden = tuple(dict.fromkeys(forbidden_ids))
     forbidden_with_eos = (*base_forbidden, cfg.eos_token_id)
 
@@ -1341,6 +1453,10 @@ def generate_tokens(
 
     batch_size = sequences.size(0)
     max_seq_len = model.config.max_seq_len
+    if max_seq_len <= prefix_len:
+        raise ValueError(
+            f"Model max_seq_len ({max_seq_len}) must be > tokenizer prefix_length ({prefix_len})"
+        )
     window_keep_len = min(max_seq_len, max(prefix_len + 1, max_seq_len // 2))
     tail_start = max(prefix_len, sequences.size(1) - (max_seq_len - prefix_len))
     finished = torch.zeros(batch_size, dtype=torch.bool, device=resolved_device)
@@ -1371,6 +1487,7 @@ def generate_tokens(
                 (*style_token_ids, style_uncond_id) if active_cfg else style_token_ids
             )
             num_branches = len(branch_style_ids)
+            uncond_branch_index = num_style_branches if active_cfg else None
 
             window_len = prefix_len + (sequences.size(1) - tail_start)
             if window_len > max_seq_len:
@@ -1380,7 +1497,13 @@ def generate_tokens(
             if cfg.use_cache:
                 if kv_cache is None:
                     context = _build_context_window(sequences, tail_start, prefix_len)
-                    model_input = _build_branch_batch(context, branch_style_ids)
+                    model_input = _build_branch_batch(
+                        context,
+                        branch_style_ids,
+                        uncond_branch_index=uncond_branch_index,
+                        uncond_profile_ids=uncond_profile_ids,
+                        profile_slot_start=profile_slot_start,
+                    )
                     logits, _, kv_cache = model(model_input, use_cache=True)
                 else:
                     new_tokens = sequences[:, cached_seq_len:]
@@ -1391,7 +1514,13 @@ def generate_tokens(
                 cached_seq_len = sequences.size(1)
             else:
                 context = _build_context_window(sequences, tail_start, prefix_len)
-                model_input = _build_branch_batch(context, branch_style_ids)
+                model_input = _build_branch_batch(
+                    context,
+                    branch_style_ids,
+                    uncond_branch_index=uncond_branch_index,
+                    uncond_profile_ids=uncond_profile_ids,
+                    profile_slot_start=profile_slot_start,
+                )
                 logits, _ = model(model_input)
 
             last_logits = logits[:, -1, :]

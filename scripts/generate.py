@@ -202,6 +202,60 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
+        "--pace",
+        type=str,
+        default=None,
+        help=(
+            "Optional musical pace profile conditioning (unspec, slow, moderate, fast). "
+            "Requires a 288-vocab checkpoint trained with profile tokens."
+        ),
+    )
+    parser.add_argument(
+        "--texture",
+        type=str,
+        default=None,
+        help=(
+            "Optional musical texture profile conditioning (unspec, linear, balanced, "
+            "chordal). Requires a 288-vocab checkpoint trained with profile tokens."
+        ),
+    )
+    parser.add_argument(
+        "--voicing",
+        type=str,
+        default=None,
+        help=(
+            "Optional musical voicing profile conditioning (unspec, blended, balanced, "
+            "cantabile). Requires a 288-vocab checkpoint trained with profile tokens."
+        ),
+    )
+    parser.add_argument(
+        "--dynamics",
+        type=str,
+        default=None,
+        help=(
+            "Optional musical dynamics profile conditioning (unspec, soft, moderate, "
+            "bold). Requires a 288-vocab checkpoint trained with profile tokens."
+        ),
+    )
+    parser.add_argument(
+        "--harmony",
+        type=str,
+        default=None,
+        help=(
+            "Optional musical harmony profile conditioning (unspec, diatonic, colorful, "
+            "chromatic). Requires a 288-vocab checkpoint trained with profile tokens."
+        ),
+    )
+    parser.add_argument(
+        "--energy",
+        type=str,
+        default=None,
+        help=(
+            "Optional musical energy-arc profile conditioning (unspec, steady, arch, "
+            "valley, rise, fade). Requires a 288-vocab checkpoint trained with profile tokens."
+        ),
+    )
+    parser.add_argument(
         "--target-duration-sec",
         type=float,
         default=None,
@@ -255,7 +309,7 @@ def main(argv: list[str] | None = None) -> int:
     device = resolve_device(args.device)
     model, tokenizer = load_checkpoint_for_generation(args.checkpoint, device=device)
 
-    prefix_len = 1 + int(tokenizer.has_length_tokens)
+    prefix_len = tokenizer.prefix_length
     prompt_tokens: list[int] | None = None
     if args.prompt_midi is not None:
         if args.prompt_max_tokens is not None and args.prompt_max_tokens < 1:
@@ -291,6 +345,12 @@ def main(argv: list[str] | None = None) -> int:
         style_curve=args.style_curve,
         style_blend=args.style_blend,
         length=args.length,
+        pace=args.pace,
+        texture=args.texture,
+        voicing=args.voicing,
+        dynamics=args.dynamics,
+        harmony=args.harmony,
+        energy=args.energy,
         target_duration_sec=args.target_duration_sec,
         cfg_scale=args.cfg_scale,
         cfg_max_tokens=args.cfg_max_tokens,
@@ -321,6 +381,24 @@ def main(argv: list[str] | None = None) -> int:
         else:
             len_name = tokenizer.length_to_name(None)
         cond_desc += f", length={len_name}"
+    profile_values = config.profile_values()
+    specified_profiles = {g: v for g, v in profile_values.items() if v is not None}
+    if tokenizer.has_profile_tokens:
+        resolved_profile_ids = tokenizer.profiles_to_tokens(profile_values)
+        unspec_profile_ids = tokenizer.profile_unspec_tokens()
+        active_profile_names = [
+            tokenizer.token_to_name(tok_id)
+            for tok_id, unspec_id in zip(resolved_profile_ids, unspec_profile_ids)
+            if tok_id != unspec_id
+        ]
+        profile_summary = ",".join(active_profile_names) if active_profile_names else "unspec"
+        cond_desc += f", profile={profile_summary}"
+    elif specified_profiles:
+        flags = ", ".join(f"--{group}" for group in specified_profiles)
+        raise ValueError(
+            "Checkpoint tokenizer does not include musical profile tokens; "
+            f"cannot use profile conditioning ({flags})"
+        )
     if config.target_duration_sec is not None:
         cond_desc += f", target_duration_sec={config.target_duration_sec:.1f}"
 

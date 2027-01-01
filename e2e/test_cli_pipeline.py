@@ -1,8 +1,9 @@
-"""Black-box E2E CLI pipeline tests for Nocturne v3 (vocab_size=262):
+"""Black-box E2E CLI pipeline tests for Nocturne v3 (vocab_size=262 / 288):
 tokenize -> train (257 --no-length-tokens) -> auto-resume -> export -> warm-start
-(257 -> 262 with LENGTH_* & balanced composer sampling) -> generate (80-composer
-transliterations, batched KV-cache/CFG/DRY/prompt-midi/target-duration) -> evaluate -> DPO,
-plus multi-corpus preparation (MAESTRO + ATEPP + Aria) and progressive RoPE context extension.
+(257 -> 262 with LENGTH_* & balanced composer sampling; 262 -> 288 with 6-group musical
+profile tokens) -> generate (80-composer transliterations, batched KV-cache/CFG/DRY/
+prompt-midi/target-duration/profile conditioning) -> evaluate -> DPO, plus multi-corpus
+preparation (MAESTRO + ATEPP + Aria) and progressive RoPE context extension.
 """
 
 from __future__ import annotations
@@ -2369,3 +2370,435 @@ def test_silence_and_pedal_guards_cli(tmp_path: Path) -> None:
             check=False,
         )
         assert proc.returncode != 0, f"Expected failure for {bad_args}, got rc=0"
+
+
+def test_stage5_profile_tokens_warm_start_generate_evaluate_e2e(tmp_path: Path) -> None:
+    """Black-box CPU E2E test for Stage 5 musical profile tokens (vocab_size 262 -> 288):
+    - On-disk v3 uint16 shards stay 262-vocab (include_profile_tokens=False)
+    - 262-vocab base train -> 262 -> 288 --init-from warm-start (--use-profile-tokens)
+    - 288-vocab --auto-resume
+    - Profile-conditioned scripts/generate.py (default UNSPEC, all 6 explicit flags + CFG +
+      sliding window + KV-cache parity, --style uncond + profile CFG decay, prompt-MIDI
+      continuation, and negative guard on 262-vocab checkpoint)
+    - scripts/evaluate_midi.py on generated batch + scripts/remote_run.py launch --dry-run.
+    """
+    maestro_root = _create_mini_maestro(tmp_path / "maestro")
+    token_dir = tmp_path / "tokens_v3"
+    _run_cli(
+        "scripts/tokenize_maestro.py",
+        "--data-dir",
+        str(maestro_root),
+        "--output-dir",
+        str(token_dir),
+    )
+    meta = json.loads((token_dir / "metadata.json").read_text(encoding="utf-8"))
+    assert meta["vocab_size"] == 262
+    assert meta["tokenizer_config"]["include_length_tokens"] is True
+    assert meta["tokenizer_config"]["include_profile_tokens"] is False
+
+    # 1) Train a compact 262-vocab base checkpoint on CPU.
+    base_dir = tmp_path / "ckpt_base_262"
+    base_proc = _run_cli(
+        "scripts/train.py",
+        "--token-dir",
+        str(token_dir),
+        "--output-dir",
+        str(base_dir),
+        "--preset",
+        "small",
+        "--d-model",
+        "64",
+        "--n-heads",
+        "4",
+        "--n-layers",
+        "2",
+        "--d-ff",
+        "128",
+        "--context-length",
+        "32",
+        "--batch-size",
+        "2",
+        "--grad-accum-steps",
+        "1",
+        "--max-steps",
+        "2",
+        "--warmup-steps",
+        "1",
+        "--eval-interval",
+        "2",
+        "--eval-max-batches",
+        "2",
+        "--save-interval",
+        "2",
+        "--log-interval",
+        "1",
+        "--num-workers",
+        "0",
+        "--precision",
+        "fp32",
+        "--device",
+        "cpu",
+    )
+    assert "final_step=2" in base_proc.stdout
+    base_inf = base_dir / "best_inference.pt"
+    assert base_inf.is_file()
+    base_payload = torch.load(base_inf, map_location="cpu", weights_only=False)
+    assert base_payload["model_config"]["vocab_size"] == 262
+    assert base_payload["tokenizer_config"]["include_length_tokens"] is True
+    assert base_payload["tokenizer_config"]["include_profile_tokens"] is False
+
+    # Guard: --use-profile-tokens cannot be combined with --no-length-tokens.
+    bad_train_proc = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts/train.py"),
+            "--token-dir",
+            str(token_dir),
+            "--output-dir",
+            str(tmp_path / "bad_profile_train"),
+            "--use-profile-tokens",
+            "--no-length-tokens",
+            "--device",
+            "cpu",
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_train_proc.returncode != 0
+
+    # 2) Warm-start 262 -> 288 with online post-augmentation profile labeling.
+    profile_dir = tmp_path / "ckpt_stage5_288"
+    profile_train_common = [
+        "--token-dir",
+        str(token_dir),
+        "--output-dir",
+        str(profile_dir),
+        "--context-length",
+        "32",
+        "--use-profile-tokens",
+        "--profile-dropout-prob",
+        "0.25",
+        "--all-profile-dropout-prob",
+        "0.10",
+        "--style-dropout-prob",
+        "0.15",
+        "--length-dropout-prob",
+        "0.15",
+        "--time-stretch-range",
+        "0.05",
+        "--random-crop",
+        "--bos-sample-prob",
+        "0.15",
+        "--eos-sample-prob",
+        "0.15",
+        "--batch-size",
+        "2",
+        "--grad-accum-steps",
+        "1",
+        "--warmup-steps",
+        "1",
+        "--eval-interval",
+        "2",
+        "--eval-max-batches",
+        "2",
+        "--save-interval",
+        "2",
+        "--log-interval",
+        "1",
+        "--num-workers",
+        "0",
+        "--precision",
+        "fp32",
+        "--device",
+        "cpu",
+    ]
+    warm_proc = _run_cli(
+        "scripts/train.py",
+        *profile_train_common,
+        "--init-from",
+        str(base_inf),
+        "--max-steps",
+        "2",
+    )
+    assert "Warm-starting weights" in warm_proc.stdout
+    assert "vocab_ext=262->288" in warm_proc.stdout
+    assert "profile_drop=0.25(all=0.10)" in warm_proc.stdout
+    assert "steps=0->2" in warm_proc.stdout
+    assert "final_step=2" in warm_proc.stdout
+    assert (profile_dir / "latest.pt").is_file()
+    assert (profile_dir / "best.pt").is_file()
+    assert (profile_dir / "metrics.jsonl").is_file()
+    profile_inf = profile_dir / "best_inference.pt"
+    assert profile_inf.is_file()
+
+    warm_payload = torch.load(profile_inf, map_location="cpu", weights_only=False)
+    assert warm_payload["model_config"]["vocab_size"] == 288
+    assert warm_payload["tokenizer_config"]["include_length_tokens"] is True
+    assert warm_payload["tokenizer_config"]["include_profile_tokens"] is True
+
+    # 3) Auto-resume the 288-vocab run from latest.pt (step 2 -> 4).
+    resume_proc = _run_cli(
+        "scripts/train.py",
+        *profile_train_common,
+        "--auto-resume",
+        "--max-steps",
+        "4",
+    )
+    assert "Auto-resuming from existing checkpoint" in resume_proc.stdout
+    assert "profile_drop=0.25(all=0.10)" in resume_proc.stdout
+    assert "steps=2->4" in resume_proc.stdout
+    assert "final_step=4" in resume_proc.stdout
+
+    resumed_payload = torch.load(profile_dir / "latest.pt", map_location="cpu", weights_only=False)
+    assert resumed_payload["step"] == 4
+    assert resumed_payload["model_config"]["vocab_size"] == 288
+    assert resumed_payload["tokenizer_config"]["include_profile_tokens"] is True
+
+    # 4) Profile-conditioned CLI generation on the 288-vocab checkpoint.
+    gen_dir = tmp_path / "gen_288"
+    gen_dir.mkdir(parents=True)
+
+    # 4a) Default UNSPEC profile (no profile CLI flags passed).
+    unspec_mid = gen_dir / "unspec_default.mid"
+    unspec_proc = _run_cli(
+        "scripts/generate.py",
+        "--checkpoint",
+        str(profile_inf),
+        "--output",
+        str(unspec_mid),
+        "--style",
+        "chopin",
+        "--length",
+        "short",
+        "--max-new-tokens",
+        "16",
+        "--no-eos",
+        "--seed",
+        "11",
+        "--device",
+        "cpu",
+    )
+    assert "style=COMPOSER_CHOPIN" in unspec_proc.stdout
+    assert "length=LENGTH_SHORT" in unspec_proc.stdout
+    assert "profile=unspec" in unspec_proc.stdout
+    _assert_valid_midi(unspec_mid)
+
+    # 4b) All 6 explicit profile flags + CFG + sliding window (40 > ctx=32) +
+    #     greedy KV-cache vs --no-cache byte parity.
+    explicit_cached = gen_dir / "explicit_all6_cfg.mid"
+    explicit_uncached = tmp_path / "explicit_all6_cfg_uncached.mid"
+    explicit_args = (
+        "--checkpoint",
+        str(profile_inf),
+        "--style",
+        "chopin",
+        "--length",
+        "short",
+        "--pace",
+        "fast",
+        "--texture",
+        "chordal",
+        "--voicing",
+        "cantabile",
+        "--dynamics",
+        "bold",
+        "--harmony",
+        "chromatic",
+        "--energy",
+        "arch",
+        "--cfg-scale",
+        "1.6",
+        "--max-new-tokens",
+        "40",
+        "--no-eos",
+        "--temperature",
+        "0.0",
+        "--device",
+        "cpu",
+    )
+    explicit_proc = _run_cli(
+        "scripts/generate.py",
+        "--output",
+        str(explicit_cached),
+        *explicit_args,
+    )
+    assert (
+        "profile=PACE_FAST,TEXTURE_CHORDAL,VOICING_CANTABILE,"
+        "DYNAMICS_BOLD,HARMONY_CHROMATIC,ENERGY_ARCH" in explicit_proc.stdout
+    )
+    assert "cfg_scale=1.6" in explicit_proc.stdout
+    _run_cli(
+        "scripts/generate.py",
+        "--output",
+        str(explicit_uncached),
+        "--no-cache",
+        *explicit_args,
+    )
+    assert explicit_cached.read_bytes() == explicit_uncached.read_bytes()
+    _assert_valid_midi(explicit_cached)
+
+    # 4c) --style uncond paired with partial profile flags + decaying CFG past max_seq_len +
+    #     KV-cache vs --no-cache parity.
+    uncond_prof_cached = gen_dir / "uncond_profile_cfg.mid"
+    uncond_prof_uncached = tmp_path / "uncond_profile_cfg_uncached.mid"
+    uncond_prof_args = (
+        "--checkpoint",
+        str(profile_inf),
+        "--style",
+        "uncond",
+        "--pace",
+        "slow",
+        "--energy",
+        "fade",
+        "--cfg-scale",
+        "1.5",
+        "--cfg-max-tokens",
+        "10",
+        "--max-new-tokens",
+        "40",
+        "--no-eos",
+        "--temperature",
+        "0.0",
+        "--device",
+        "cpu",
+    )
+    uncond_prof_proc = _run_cli(
+        "scripts/generate.py",
+        "--output",
+        str(uncond_prof_cached),
+        *uncond_prof_args,
+    )
+    assert "style=STYLE_UNCOND" in uncond_prof_proc.stdout
+    assert "profile=PACE_SLOW,ENERGY_FADE" in uncond_prof_proc.stdout
+    assert "cfg_scale=1.5->1.0@10" in uncond_prof_proc.stdout
+    _run_cli(
+        "scripts/generate.py",
+        "--output",
+        str(uncond_prof_uncached),
+        "--no-cache",
+        *uncond_prof_args,
+    )
+    assert uncond_prof_cached.read_bytes() == uncond_prof_uncached.read_bytes()
+    _assert_valid_midi(uncond_prof_cached)
+
+    # 4d) Prompt-MIDI continuation on 288-vocab checkpoint with profile flags + CFG.
+    motif_path = tmp_path / "motif_288.mid"
+    _write_piano_midi(motif_path, (60, 64, 67, 72))
+    cont_mid = gen_dir / "prompt_cont_profile.mid"
+    cont_proc = _run_cli(
+        "scripts/generate.py",
+        "--checkpoint",
+        str(profile_inf),
+        "--prompt-midi",
+        str(motif_path),
+        "--prompt-max-tokens",
+        "8",
+        "--style",
+        "chopin",
+        "--pace",
+        "moderate",
+        "--texture",
+        "balanced",
+        "--cfg-scale",
+        "1.4",
+        "--output",
+        str(cont_mid),
+        "--max-new-tokens",
+        "16",
+        "--no-eos",
+        "--seed",
+        "13",
+        "--device",
+        "cpu",
+    )
+    assert "profile=PACE_MODERATE,TEXTURE_BALANCED" in cont_proc.stdout
+    _assert_valid_midi(cont_mid, require_notes=True)
+
+    # 4e) Negative guard: passing any profile flag to a 262-vocab checkpoint must fail cleanly.
+    bad_profile_proc = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts/generate.py"),
+            "--checkpoint",
+            str(base_inf),
+            "--output",
+            str(tmp_path / "bad_profile_262.mid"),
+            "--pace",
+            "fast",
+            "--energy",
+            "arch",
+            "--max-new-tokens",
+            "8",
+            "--device",
+            "cpu",
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_profile_proc.returncode != 0
+    assert "does not include musical profile tokens" in bad_profile_proc.stderr
+    assert "--pace" in bad_profile_proc.stderr
+
+    # 5) Evaluate the generated 288-vocab MIDI batch with scripts/evaluate_midi.py.
+    report_path = tmp_path / "stage5_metrics.json"
+    eval_proc = _run_cli(
+        "scripts/evaluate_midi.py",
+        str(gen_dir),
+        "--json-out",
+        str(report_path),
+    )
+    assert "SUMMARY" in eval_proc.stdout
+    assert report_path.is_file()
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["summary"]["file_count"] == 4
+    assert len(report["files"]) == 4
+    for entry in report["files"]:
+        for key in (
+            "note_count",
+            "duration_sec",
+            "onset_rate",
+            "chord_ge3_ratio",
+            "top_voice_vel_lead",
+            "mean_velocity",
+            "pitch_class_entropy",
+            "energy_arc",
+            "energy_segments",
+        ):
+            assert key in entry
+
+    # 6) Verify scripts/remote_run.py launch --use-profile-tokens --dry-run (and default off).
+    dry_on_proc = _run_cli(
+        "scripts/remote_run.py",
+        "launch",
+        "--remote-dir",
+        "/tmp/nocturne_remote_test",
+        "--train",
+        "--use-profile-tokens",
+        "--profile-dropout-prob",
+        "0.3",
+        "--all-profile-dropout-prob",
+        "0.15",
+        "--init-from",
+        "checkpoints/stage4/best_inference.pt",
+        "--dry-run",
+    )
+    assert "=== DRY RUN REMOTE SCRIPT ===" in dry_on_proc.stdout
+    assert "--use-profile-tokens" in dry_on_proc.stdout
+    assert "--profile-dropout-prob 0.3" in dry_on_proc.stdout
+    assert "--all-profile-dropout-prob 0.15" in dry_on_proc.stdout
+    assert "--init-from checkpoints/stage4/best_inference.pt" in dry_on_proc.stdout
+
+    dry_off_proc = _run_cli(
+        "scripts/remote_run.py",
+        "launch",
+        "--remote-dir",
+        "/tmp/nocturne_remote_test",
+        "--train",
+        "--dry-run",
+    )
+    assert "=== DRY RUN REMOTE SCRIPT ===" in dry_off_proc.stdout
+    assert "--use-profile-tokens" not in dry_off_proc.stdout

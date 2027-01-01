@@ -1,6 +1,7 @@
 """Transparent solo-piano MIDI event tokenizer (v3 Compact Vocabulary + Top-80 Composers).
 
-Token layout (default config, vocab_size = 262; 257 when include_length_tokens=False):
+Token layout (default config, vocab_size = 262; 257 when include_length_tokens=False;
+288 when include_profile_tokens=True):
   - Special tokens (3): PAD=0, BOS=1, EOS=2
   - Style / Composer control tokens (81, IDs 3..83): STYLE_UNCOND (ID 3) +
     Top-80 canonical piano composers (COMPOSER_BACH..COMPOSER_YOSHIMATSU, IDs 4..83)
@@ -12,6 +13,9 @@ Token layout (default config, vocab_size = 262; 257 when include_length_tokens=F
   - Optional static global Length-bucket control tokens (5, IDs 257..261 when
     include_length_tokens=True): LENGTH_UNSPEC, LENGTH_SHORT (<3m),
     LENGTH_MEDIUM (3-6m), LENGTH_LONG (6-10m), LENGTH_EPIC (>=10m)
+  - Optional static musical Profile control tokens (26, IDs 262..287 when
+    include_profile_tokens=True): PACE (4), TEXTURE (4), VOICING (4),
+    DYNAMICS (4), HARMONY (4), ENERGY (6), each starting with *_UNSPEC
 """
 
 from __future__ import annotations
@@ -20,7 +24,7 @@ import heapq
 import re
 import unicodedata
 from bisect import bisect_left
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -197,6 +201,93 @@ _LENGTH_ALIAS_TO_NAME.update(
         "extended": "LENGTH_EPIC",
     }
 )
+
+PACE_TOKEN_NAMES: tuple[str, ...] = (
+    "PACE_UNSPEC",
+    "PACE_SLOW",
+    "PACE_MODERATE",
+    "PACE_FAST",
+)
+TEXTURE_TOKEN_NAMES: tuple[str, ...] = (
+    "TEXTURE_UNSPEC",
+    "TEXTURE_LINEAR",
+    "TEXTURE_BALANCED",
+    "TEXTURE_CHORDAL",
+)
+VOICING_TOKEN_NAMES: tuple[str, ...] = (
+    "VOICING_UNSPEC",
+    "VOICING_BLENDED",
+    "VOICING_BALANCED",
+    "VOICING_CANTABILE",
+)
+DYNAMICS_TOKEN_NAMES: tuple[str, ...] = (
+    "DYNAMICS_UNSPEC",
+    "DYNAMICS_SOFT",
+    "DYNAMICS_MODERATE",
+    "DYNAMICS_BOLD",
+)
+HARMONY_TOKEN_NAMES: tuple[str, ...] = (
+    "HARMONY_UNSPEC",
+    "HARMONY_DIATONIC",
+    "HARMONY_COLORFUL",
+    "HARMONY_CHROMATIC",
+)
+ENERGY_TOKEN_NAMES: tuple[str, ...] = (
+    "ENERGY_UNSPEC",
+    "ENERGY_STEADY",
+    "ENERGY_ARCH",
+    "ENERGY_VALLEY",
+    "ENERGY_RISE",
+    "ENERGY_FADE",
+)
+
+PROFILE_GROUP_ORDER: tuple[str, ...] = (
+    "pace",
+    "texture",
+    "voicing",
+    "dynamics",
+    "harmony",
+    "energy",
+)
+PROFILE_TOKEN_GROUPS: dict[str, tuple[str, ...]] = {
+    "pace": PACE_TOKEN_NAMES,
+    "texture": TEXTURE_TOKEN_NAMES,
+    "voicing": VOICING_TOKEN_NAMES,
+    "dynamics": DYNAMICS_TOKEN_NAMES,
+    "harmony": HARMONY_TOKEN_NAMES,
+    "energy": ENERGY_TOKEN_NAMES,
+}
+PROFILE_TOKEN_NAMES: tuple[str, ...] = tuple(
+    name for group in PROFILE_GROUP_ORDER for name in PROFILE_TOKEN_GROUPS[group]
+)
+
+
+def _build_profile_alias_maps() -> dict[str, dict[str, str]]:
+    extra_aliases: dict[str, dict[str, str]] = {
+        "pace": {"mid": "PACE_MODERATE", "medium": "PACE_MODERATE"},
+        "dynamics": {"mid": "DYNAMICS_MODERATE", "medium": "DYNAMICS_MODERATE"},
+        "harmony": {"colourful": "HARMONY_COLORFUL"},
+    }
+    maps: dict[str, dict[str, str]] = {}
+    for group in PROFILE_GROUP_ORDER:
+        names = PROFILE_TOKEN_GROUPS[group]
+        prefix = f"{group}_"
+        unspec_name = names[0]
+        group_map: dict[str, str] = {
+            "unspec": unspec_name,
+            "unspecified": unspec_name,
+            "none": unspec_name,
+        }
+        for name in names:
+            lower_name = name.lower()
+            group_map[lower_name] = name
+            group_map[lower_name.removeprefix(prefix)] = name
+        group_map.update(extra_aliases.get(group, {}))
+        maps[group] = group_map
+    return maps
+
+
+_PROFILE_ALIAS_TO_NAME: dict[str, dict[str, str]] = _build_profile_alias_maps()
 
 # 120 BPM (500,000 us/beat) with 500 ticks/beat gives exactly 1 tick per millisecond.
 MIDI_TEMPO_US_PER_BEAT = 500_000
@@ -532,6 +623,30 @@ def resolve_length_name(length: str | None) -> str:
     return resolved
 
 
+def resolve_profile_name(group: str, value: str | None) -> str:
+    """Resolve a musical profile group and alias to its canonical <GROUP>_<VALUE> token name."""
+    group_key = _normalize_ascii_lower(group)
+    alias_map = _PROFILE_ALIAS_TO_NAME.get(group_key)
+    if alias_map is None:
+        expected_groups = ", ".join(PROFILE_GROUP_ORDER)
+        raise ValueError(f"Unknown profile group '{group}'; expected one of {expected_groups}")
+    if value is None:
+        return PROFILE_TOKEN_GROUPS[group_key][0]
+    normalized = _normalize_ascii_lower(value)
+    if not normalized:
+        return PROFILE_TOKEN_GROUPS[group_key][0]
+    resolved = alias_map.get(normalized)
+    if resolved is None:
+        prefix = f"{group_key}_"
+        expected_values = ", ".join(
+            name.lower().removeprefix(prefix) for name in PROFILE_TOKEN_GROUPS[group_key]
+        )
+        raise ValueError(
+            f"Unknown {group_key} value '{value}'; expected one of {expected_values}"
+        )
+    return resolved
+
+
 def _build_duration_bins_ms(
     num_bins: int,
     min_ms: int,
@@ -609,6 +724,7 @@ class TokenizerConfig:
     time_shift_bins_ms: tuple[int, ...] = DEFAULT_TIME_SHIFT_BINS_MS
     sustain_threshold: int = 64
     include_length_tokens: bool = True
+    include_profile_tokens: bool = False
 
     def __post_init__(self) -> None:
         if self.version != TOKENIZER_VERSION:
@@ -654,6 +770,8 @@ class TokenizerConfig:
             prev_ms = shift_ms
         if not (1 <= self.sustain_threshold <= 127):
             raise ValueError(f"sustain_threshold must be in 1..127, got {self.sustain_threshold}")
+        if self.include_profile_tokens and not self.include_length_tokens:
+            raise ValueError("include_profile_tokens=True requires include_length_tokens=True")
 
     @property
     def num_styles(self) -> int:
@@ -674,6 +792,10 @@ class TokenizerConfig:
     @property
     def num_lengths(self) -> int:
         return len(LENGTH_TOKEN_NAMES) if self.include_length_tokens else 0
+
+    @property
+    def num_profile_tokens(self) -> int:
+        return len(PROFILE_TOKEN_NAMES) if self.include_profile_tokens else 0
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -725,7 +847,22 @@ class PianoTokenizer:
             self.length_medium_id = None
             self.length_long_id = None
             self.length_epic_id = None
-        self.vocab_size = self.length_offset + self.config.num_lengths
+        self.profile_offset = self.length_offset + self.config.num_lengths
+        self.has_profile_tokens = self.config.include_profile_tokens
+        if self.has_profile_tokens:
+            profile_group_offsets: dict[str, int] = {}
+            profile_unspec_ids: dict[str, int] = {}
+            cursor = self.profile_offset
+            for group in PROFILE_GROUP_ORDER:
+                profile_group_offsets[group] = cursor
+                profile_unspec_ids[group] = cursor
+                cursor += len(PROFILE_TOKEN_GROUPS[group])
+            self.profile_group_offsets: dict[str, int] = profile_group_offsets
+            self.profile_unspec_ids: dict[str, int] = profile_unspec_ids
+        else:
+            self.profile_group_offsets = {}
+            self.profile_unspec_ids = {}
+        self.vocab_size = self.profile_offset + self.config.num_profile_tokens
 
         self._duration_bins_ms = _build_duration_bins_ms(
             num_bins=self.config.num_duration_bins,
@@ -757,6 +894,15 @@ class PianoTokenizer:
         """Strictly increasing time-shift bin values in milliseconds."""
         return self._time_shift_bins_ms
 
+    @property
+    def prefix_length(self) -> int:
+        """Number of static conditioning prefix tokens before BOS (1, 2, or 8)."""
+        return (
+            1
+            + int(self.has_length_tokens)
+            + (len(PROFILE_GROUP_ORDER) if self.has_profile_tokens else 0)
+        )
+
     def _build_token_names(self) -> list[str]:
         names = ["PAD", "BOS", "EOS", *STYLE_TOKEN_NAMES]
         for pitch in range(self.config.min_pitch, self.config.max_pitch + 1):
@@ -770,6 +916,8 @@ class PianoTokenizer:
         names.extend(["PEDAL_OFF", "PEDAL_ON"])
         if self.has_length_tokens:
             names.extend(LENGTH_TOKEN_NAMES)
+        if self.has_profile_tokens:
+            names.extend(PROFILE_TOKEN_NAMES)
         return names
 
     def token_to_name(self, token_id: int) -> str:
@@ -830,6 +978,20 @@ class PianoTokenizer:
             self.length_offset <= token_id < self.length_offset + len(LENGTH_TOKEN_NAMES)
         )
 
+    def is_profile_token(self, token_id: int) -> bool:
+        """Return True if ``token_id`` is a static musical profile conditioning token."""
+        return self.has_profile_tokens and (
+            self.profile_offset <= token_id < self.profile_offset + len(PROFILE_TOKEN_NAMES)
+        )
+
+    def is_prefix_token(self, token_id: int) -> bool:
+        """Return True if ``token_id`` is a static prefix token (style, length, or profile)."""
+        return (
+            self.is_style_token(token_id)
+            or self.is_length_token(token_id)
+            or self.is_profile_token(token_id)
+        )
+
     def length_to_name(self, length: str | None) -> str:
         """Resolve a length bucket alias to its canonical LENGTH_* token name."""
         return resolve_length_name(length)
@@ -839,6 +1001,44 @@ class PianoTokenizer:
         if not self.has_length_tokens:
             raise ValueError("Tokenizer does not include LENGTH_* tokens")
         return self._name_to_id[resolve_length_name(length)]
+
+    def profile_to_name(self, group: str, value: str | None) -> str:
+        """Resolve a profile group and alias to its canonical <GROUP>_<VALUE> token name."""
+        return resolve_profile_name(group, value)
+
+    def profile_to_token(self, group: str, value: str | None) -> int:
+        """Resolve a profile group and alias to its token ID (requires profile tokens)."""
+        if not self.has_profile_tokens:
+            raise ValueError("Tokenizer does not include profile tokens")
+        return self._name_to_id[resolve_profile_name(group, value)]
+
+    def profile_unspec_tokens(self) -> tuple[int, ...]:
+        """Return all 6 *_UNSPEC profile token IDs in PROFILE_GROUP_ORDER."""
+        if not self.has_profile_tokens:
+            raise ValueError("Tokenizer does not include profile tokens")
+        return tuple(self.profile_unspec_ids[group] for group in PROFILE_GROUP_ORDER)
+
+    def profiles_to_tokens(
+        self, profiles: Mapping[str, str | None] | None = None
+    ) -> tuple[int, ...]:
+        """Resolve a mapping of profile group -> alias into 6 token IDs in prefix order."""
+        if not self.has_profile_tokens:
+            raise ValueError("Tokenizer does not include profile tokens")
+        if profiles is None:
+            return self.profile_unspec_tokens()
+        normalized_profiles: dict[str, str | None] = {}
+        for raw_group, value in profiles.items():
+            group_key = _normalize_ascii_lower(raw_group)
+            if group_key not in PROFILE_TOKEN_GROUPS:
+                expected_groups = ", ".join(PROFILE_GROUP_ORDER)
+                raise ValueError(
+                    f"Unknown profile group '{raw_group}'; expected one of {expected_groups}"
+                )
+            normalized_profiles[group_key] = value
+        return tuple(
+            self._name_to_id[resolve_profile_name(group, normalized_profiles.get(group))]
+            for group in PROFILE_GROUP_ORDER
+        )
 
     def duration_ms_to_length_token(self, duration_ms: float) -> int:
         """Map a piece's total duration in milliseconds to its static LENGTH_* bucket token ID."""
@@ -1072,8 +1272,8 @@ class PianoTokenizer:
 
         Schedules exact ``note_off`` ticks from ``DURATION`` tokens, prevents overlapping
         same-pitch stuck notes, gracefully handles malformed/unpaired ``NOTE_ON`` (using
-        ``default_duration_ms``) or stray ``DURATION`` tokens, ignores PAD/BOS/style/length
-        control tokens, and stops on EOS.
+        ``default_duration_ms``) or stray ``DURATION`` tokens, ignores PAD/BOS/style/length/
+        profile control tokens, and stops on EOS.
         """
         midi = mido.MidiFile(ticks_per_beat=MIDI_TICKS_PER_BEAT)
         track = mido.MidiTrack()
@@ -1142,11 +1342,7 @@ class PianoTokenizer:
             if pending_note is not None:
                 flush_pending_note(default_duration_ticks)
 
-            if (
-                token_id in (self.pad_id, self.bos_id)
-                or self.is_style_token(token_id)
-                or self.is_length_token(token_id)
-            ):
+            if token_id in (self.pad_id, self.bos_id) or self.is_prefix_token(token_id):
                 continue
             if token_id == self.eos_id:
                 break

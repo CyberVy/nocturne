@@ -72,13 +72,19 @@ def build_parser() -> argparse.ArgumentParser:
         "--time-stretch-range",
         type=float,
         default=0.05,
-        help="Train-only uniform time-stretch range r scaling durations/shifts in [1-r, 1+r] (default: 0.05).",
+        help=(
+            "Train-only uniform time-stretch range r scaling durations/shifts in [1-r, 1+r] "
+            "(default: 0.05)."
+        ),
     )
     parser.add_argument(
         "--style-dropout-prob",
         type=float,
         default=0.15,
-        help="Train-only probability of dropping style prefix to STYLE_UNCOND for CFG (default: 0.15).",
+        help=(
+            "Train-only probability of dropping style prefix to STYLE_UNCOND for CFG "
+            "(default: 0.15)."
+        ),
     )
     parser.add_argument(
         "--length-dropout-prob",
@@ -92,7 +98,36 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--no-length-tokens",
         action="store_true",
-        help="Disable static global LENGTH_* prefix tokens (257-token v3 layout instead of default 262).",
+        help=(
+            "Disable static global LENGTH_* prefix tokens "
+            "(257-token v3 layout instead of default 262)."
+        ),
+    )
+    parser.add_argument(
+        "--use-profile-tokens",
+        action="store_true",
+        help=(
+            "Enable 6-group static musical profile prefix tokens "
+            "(288-token v3 layout; requires length tokens)."
+        ),
+    )
+    parser.add_argument(
+        "--profile-dropout-prob",
+        type=float,
+        default=0.25,
+        help=(
+            "Train-only independent probability of dropping each profile prefix token to "
+            "*_UNSPEC (default: 0.25)."
+        ),
+    )
+    parser.add_argument(
+        "--all-profile-dropout-prob",
+        type=float,
+        default=0.10,
+        help=(
+            "Train-only probability of dropping all 6 profile prefix tokens jointly to "
+            "*_UNSPEC (default: 0.10)."
+        ),
     )
     parser.add_argument(
         "--piece-sampling",
@@ -232,6 +267,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.resume is not None and args.init_from is not None:
         parser.error("--resume and --init-from are mutually exclusive")
+    if args.use_profile_tokens and args.no_length_tokens:
+        parser.error("--use-profile-tokens cannot be combined with --no-length-tokens")
 
     eval_max_batches = None if args.eval_max_batches == 0 else args.eval_max_batches
     context_length = (
@@ -251,6 +288,8 @@ def main(argv: list[str] | None = None) -> int:
         time_stretch_range=args.time_stretch_range,
         style_dropout_prob=args.style_dropout_prob,
         length_dropout_prob=args.length_dropout_prob,
+        profile_dropout_prob=args.profile_dropout_prob,
+        all_profile_dropout_prob=args.all_profile_dropout_prob,
         gradient_checkpointing=args.gradient_checkpointing,
         random_crop=args.random_crop,
         bos_sample_prob=args.bos_sample_prob,
@@ -260,6 +299,7 @@ def main(argv: list[str] | None = None) -> int:
         max_uncond_style_share=args.max_uncond_style_share,
         max_piece_tokens=args.max_piece_tokens,
         use_length_tokens=use_length_tokens,
+        use_profile_tokens=args.use_profile_tokens,
         auto_resume=args.auto_resume,
         batch_size=args.batch_size,
         length_buckets=args.length_buckets,
@@ -306,6 +346,7 @@ def main(argv: list[str] | None = None) -> int:
                 replace(
                     metadata.tokenizer_config,
                     include_length_tokens=use_length_tokens,
+                    include_profile_tokens=args.use_profile_tokens,
                 )
             )
             model_config = ModelConfig.from_preset(

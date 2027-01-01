@@ -254,7 +254,7 @@ def main(argv: list[str] | None = None) -> int:
 
     device = resolve_device(args.device)
     model, tokenizer = load_checkpoint_for_generation(args.checkpoint, device=device)
-    prefix_len = 1 + int(tokenizer.has_length_tokens)
+    prefix_len = tokenizer.prefix_length
 
     all_conditions = _build_conditions(args)
     conditions = [

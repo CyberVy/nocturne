@@ -30,7 +30,7 @@ from nocturne.data.dataset import (
 )
 from nocturne.generate import resolve_device
 from nocturne.model import ModelConfig, PianoTransformer
-from nocturne.tokenizer import PianoTokenizer, TokenizerConfig
+from nocturne.tokenizer import PROFILE_GROUP_ORDER, PianoTokenizer, TokenizerConfig
 
 
 @dataclass(frozen=True)
@@ -47,6 +47,8 @@ class TrainConfig:
     time_stretch_range: float = 0.05
     style_dropout_prob: float = 0.15
     length_dropout_prob: float = 0.15
+    profile_dropout_prob: float = 0.25
+    all_profile_dropout_prob: float = 0.10
     gradient_checkpointing: bool = False
     random_crop: bool = False
     bos_sample_prob: float = 0.0
@@ -56,6 +58,7 @@ class TrainConfig:
     max_uncond_style_share: float = 0.25
     max_piece_tokens: int | None = None
     use_length_tokens: bool = True
+    use_profile_tokens: bool = False
     auto_resume: bool = False
     batch_size: int = 16
     length_buckets: str | None = None
@@ -79,7 +82,13 @@ class TrainConfig:
     device: str = "auto"
 
     def __post_init__(self) -> None:
-        min_ctx = 1 + int(self.use_length_tokens)
+        if self.use_profile_tokens and not self.use_length_tokens:
+            raise ValueError("use_profile_tokens=True requires use_length_tokens=True")
+        min_ctx = (
+            1
+            + int(self.use_length_tokens)
+            + (len(PROFILE_GROUP_ORDER) if self.use_profile_tokens else 0)
+        )
         if self.context_length < min_ctx:
             raise ValueError(f"context_length must be >= {min_ctx}, got {self.context_length}")
         if self.rope_theta is not None and self.rope_theta <= 0.0:
@@ -157,6 +166,15 @@ class TrainConfig:
         if not (0.0 <= self.length_dropout_prob <= 1.0):
             raise ValueError(
                 f"length_dropout_prob must be in [0.0, 1.0], got {self.length_dropout_prob}"
+            )
+        if not (0.0 <= self.profile_dropout_prob <= 1.0):
+            raise ValueError(
+                f"profile_dropout_prob must be in [0.0, 1.0], got {self.profile_dropout_prob}"
+            )
+        if not (0.0 <= self.all_profile_dropout_prob <= 1.0):
+            raise ValueError(
+                f"all_profile_dropout_prob must be in [0.0, 1.0], "
+                f"got {self.all_profile_dropout_prob}"
             )
 
     def to_dict(self) -> dict[str, Any]:
@@ -475,8 +493,16 @@ def _load_warm_start_state_dict(
     *,
     old_vocab_size: int,
     new_vocab_size: int,
+    anchor_token_id: int | None = None,
+    new_row_init_std: float = 0.005,
 ) -> None:
-    """Load FP32-upcast warm-start weights, smoothly extending embeddings if vocab grew."""
+    """Load FP32-upcast warm-start weights, smoothly extending embeddings if vocab grew.
+
+    Rows ``0..old_vocab_size - 1`` are copied verbatim. New rows ``old_vocab_size..`` are
+    initialized with low-perturbation Gaussian noise (``std=new_row_init_std``, centered on
+    ``anchor_token_id`` when provided, e.g. ``LENGTH_UNSPEC``) so pretrained attention heads
+    and music-token logits are not disrupted at step 0.
+    """
     fp32_state = _upcast_state_dict_to_fp32(source_state_dict)
     if old_vocab_size == new_vocab_size:
         model.load_state_dict(fp32_state)
@@ -485,6 +511,8 @@ def _load_warm_start_state_dict(
         raise ValueError(
             f"Cannot shrink vocab_size on warm-start ({old_vocab_size} -> {new_vocab_size})"
         )
+    if new_row_init_std < 0.0:
+        raise ValueError(f"new_row_init_std must be >= 0.0, got {new_row_init_std}")
 
     src_emb = fp32_state["token_embedding.weight"]
     if src_emb.shape != (old_vocab_size, model.config.d_model):
@@ -499,7 +527,23 @@ def _load_warm_start_state_dict(
         device=src_emb.device,
     )
     extended_emb[:old_vocab_size].copy_(src_emb)
-    torch.nn.init.normal_(extended_emb[old_vocab_size:], mean=0.0, std=0.02)
+    num_new_rows = new_vocab_size - old_vocab_size
+    if anchor_token_id is not None:
+        if not (0 <= anchor_token_id < old_vocab_size):
+            raise ValueError(
+                f"anchor_token_id ({anchor_token_id}) must be in [0, {old_vocab_size})"
+            )
+        noise = (
+            torch.randn(
+                (num_new_rows, model.config.d_model),
+                dtype=torch.float32,
+                device=src_emb.device,
+            )
+            * new_row_init_std
+        )
+        extended_emb[old_vocab_size:].copy_(src_emb[anchor_token_id].unsqueeze(0) + noise)
+    else:
+        torch.nn.init.normal_(extended_emb[old_vocab_size:], mean=0.0, std=new_row_init_std)
 
     merged_state = dict(fp32_state)
     merged_state["token_embedding.weight"] = extended_emb
@@ -703,6 +747,8 @@ def _train_loop(
         time_stretch_range=train_config.time_stretch_range,
         style_dropout_prob=train_config.style_dropout_prob,
         length_dropout_prob=train_config.length_dropout_prob,
+        profile_dropout_prob=train_config.profile_dropout_prob,
+        all_profile_dropout_prob=train_config.all_profile_dropout_prob,
         seed=dataset_seed,
         random_crop=train_config.random_crop,
         bos_sample_prob=train_config.bos_sample_prob,
@@ -712,6 +758,7 @@ def _train_loop(
         max_uncond_style_share=train_config.max_uncond_style_share,
         max_piece_tokens=train_config.max_piece_tokens,
         use_length_tokens=train_config.use_length_tokens,
+        use_profile_tokens=train_config.use_profile_tokens,
         pad_to_context_length=parsed_buckets is None,
     )
     val_dataset = PianoSequenceDataset(
@@ -723,8 +770,11 @@ def _train_loop(
         time_stretch_range=0.0,
         style_dropout_prob=0.0,
         length_dropout_prob=0.0,
+        profile_dropout_prob=0.0,
+        all_profile_dropout_prob=0.0,
         eos_sample_prob=0.0,
         use_length_tokens=train_config.use_length_tokens,
+        use_profile_tokens=train_config.use_profile_tokens,
     )
     if len(train_dataset) == 0:
         raise ValueError(f"Training dataset at {train_config.token_dir} produced 0 chunks")
@@ -770,6 +820,7 @@ def _train_loop(
                 replace(
                     ckpt_tok_cfg,
                     include_length_tokens=tokenizer_config.include_length_tokens,
+                    include_profile_tokens=tokenizer_config.include_profile_tokens,
                 )
                 != tokenizer_config
             ):
@@ -850,11 +901,19 @@ def _train_loop(
         best_val_loss = float(resume_checkpoint.get("best_val_loss", float("inf")))
     elif init_checkpoint is not None:
         assert init_old_vocab_size is not None
+        anchor_token_id: int | None = None
+        if init_old_vocab_size < vocab_size:
+            length_unspec_id = train_dataset.tokenizer.length_unspec_id
+            if length_unspec_id is not None and length_unspec_id < init_old_vocab_size:
+                anchor_token_id = length_unspec_id
+            elif train_dataset.tokenizer.style_uncond_id < init_old_vocab_size:
+                anchor_token_id = train_dataset.tokenizer.style_uncond_id
         _load_warm_start_state_dict(
             raw_model,
             init_checkpoint["model_state_dict"],
             old_vocab_size=init_old_vocab_size,
             new_vocab_size=vocab_size,
+            anchor_token_id=anchor_token_id,
         )
         if dist_ctx.is_master:
             src_step = init_checkpoint.get("step", "?")
@@ -936,6 +995,12 @@ def _train_loop(
             if train_config.use_length_tokens
             else ", length=off"
         )
+        profile_label = (
+            f", profile_drop={train_config.profile_dropout_prob:.2f}"
+            f"(all={train_config.all_profile_dropout_prob:.2f})"
+            if train_config.use_profile_tokens
+            else ""
+        )
         piece_label = (
             f", max_piece_tok={train_config.max_piece_tokens}"
             if train_config.max_piece_tokens is not None
@@ -958,7 +1023,7 @@ def _train_loop(
             f"pitch_shift=+/-{train_config.pitch_shift_range}, "
             f"time_stretch=+/-{train_config.time_stretch_range:.2f}, "
             f"style_drop={train_config.style_dropout_prob:.2f}"
-            f"{len_label}{piece_label} | "
+            f"{len_label}{profile_label}{piece_label} | "
             f"batch={batch_label} | "
             f"steps={start_step}->{train_config.max_steps}",
             flush=True,

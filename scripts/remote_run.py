@@ -914,6 +914,16 @@ def _build_remote_pipeline_script(args: argparse.Namespace, remote_dir: str) -> 
             str(args.seed),
             "--auto-resume",
         ]
+        if args.use_profile_tokens:
+            train_args.extend(
+                [
+                    "--use-profile-tokens",
+                    "--profile-dropout-prob",
+                    str(args.profile_dropout_prob),
+                    "--all-profile-dropout-prob",
+                    str(args.all_profile_dropout_prob),
+                ]
+            )
         if args.random_crop:
             train_args.append("--random-crop")
         if args.rope_theta is not None:
@@ -1301,6 +1311,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_launch.add_argument("--time-stretch-range", type=float, default=0.05)
     p_launch.add_argument("--style-dropout-prob", type=float, default=0.15)
     p_launch.add_argument("--length-dropout-prob", type=float, default=0.15)
+    p_launch.add_argument(
+        "--use-profile-tokens",
+        action="store_true",
+        help="Enable 6-group static musical profile prefix tokens (288-token v3 layout).",
+    )
+    p_launch.add_argument("--profile-dropout-prob", type=float, default=0.25)
+    p_launch.add_argument("--all-profile-dropout-prob", type=float, default=0.10)
     p_launch.add_argument("--no-random-crop", dest="random_crop", action="store_false")
     p_launch.set_defaults(random_crop=True)
     p_launch.add_argument("--gradient-checkpointing", action="store_true")

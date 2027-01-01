@@ -15,7 +15,13 @@ import torch
 from torch.utils.data import Dataset, Sampler
 
 from nocturne.data.maestro import VALID_SPLITS
-from nocturne.tokenizer import PAD_TOKEN_ID, PianoTokenizer, TokenizerConfig
+from nocturne.metrics import extract_profile_labels_from_tokens
+from nocturne.tokenizer import (
+    PAD_TOKEN_ID,
+    PROFILE_GROUP_ORDER,
+    PianoTokenizer,
+    TokenizerConfig,
+)
 
 SHARD_FORMAT_VERSION = "v3"
 SHARD_METADATA_FILENAME = "metadata.json"
@@ -410,14 +416,17 @@ class PianoSequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
     """Memory-mapped PyTorch causal LM dataset over v3 tokenized piano sequences.
 
     Each item returns ``(input_ids, target_ids)`` of shape ``(context_length,)`` with a
-    conditioning prefix ``[STYLE_TOKEN, (LENGTH_TOKEN,) *music_slice]`` (defaulting to
-    ``use_length_tokens=True``). Prefix target positions ``target_ids[:prefix_len - 1]`` are
-    masked to ``PAD_TOKEN_ID`` so loss is evaluated strictly on music tokens.
+    conditioning prefix ``[STYLE_TOKEN, (LENGTH_TOKEN,), (*PROFILE_TOKENS)]`` (defaulting to
+    ``use_length_tokens=True, use_profile_tokens=False``). When ``use_profile_tokens=True``,
+    the 6 musical profile tokens (PACE, TEXTURE, VOICING, DYNAMICS, HARMONY, ENERGY) are
+    computed online after pitch-shift and time-stretch augmentations without altering on-disk
+    v3 shards. Prefix target positions ``target_ids[:prefix_len - 1]`` are masked to
+    ``PAD_TOKEN_ID`` so loss is evaluated strictly on music tokens.
 
-    All stochastic augmentations (pitch transposition, time-stretch, style/length dropout,
-    random-offset cropping, EOS tail oversampling, piece balancing, and composer-balanced
-    sampling) are strictly disabled on ``"validation"`` and ``"test"`` splits (and whenever
-    ``augment=False``).
+    All stochastic augmentations (pitch transposition, time-stretch, style/length/profile
+    dropout, random-offset cropping, EOS tail oversampling, piece balancing, and
+    composer-balanced sampling) are strictly disabled on ``"validation"`` and ``"test"`` splits
+    (and whenever ``augment=False``).
     """
 
     def __init__(
@@ -430,6 +439,8 @@ class PianoSequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         time_stretch_range: float = 0.0,
         style_dropout_prob: float = 0.15,
         length_dropout_prob: float = 0.15,
+        profile_dropout_prob: float = 0.25,
+        all_profile_dropout_prob: float = 0.10,
         seed: int | None = None,
         random_crop: bool = False,
         bos_sample_prob: float = 0.0,
@@ -439,6 +450,7 @@ class PianoSequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         max_uncond_style_share: float = 0.25,
         max_piece_tokens: int | None = None,
         use_length_tokens: bool = True,
+        use_profile_tokens: bool = False,
         pad_to_context_length: bool = True,
         augment: bool | None = None,
     ) -> None:
@@ -456,7 +468,13 @@ class PianoSequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
             raise ValueError(
                 f"max_uncond_style_share must be in (0.0, 1.0], got {max_uncond_style_share}"
             )
-        prefix_len = 1 + int(bool(use_length_tokens))
+        if use_profile_tokens and not use_length_tokens:
+            raise ValueError("use_profile_tokens=True requires use_length_tokens=True")
+        prefix_len = (
+            1
+            + int(bool(use_length_tokens))
+            + (len(PROFILE_GROUP_ORDER) if use_profile_tokens else 0)
+        )
         if context_length < prefix_len:
             raise ValueError(f"context_length must be >= {prefix_len}, got {context_length}")
         if stride is not None and stride < 1:
@@ -470,6 +488,14 @@ class PianoSequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         if not (0.0 <= length_dropout_prob <= 1.0):
             raise ValueError(
                 f"length_dropout_prob must be in [0.0, 1.0], got {length_dropout_prob}"
+            )
+        if not (0.0 <= profile_dropout_prob <= 1.0):
+            raise ValueError(
+                f"profile_dropout_prob must be in [0.0, 1.0], got {profile_dropout_prob}"
+            )
+        if not (0.0 <= all_profile_dropout_prob <= 1.0):
+            raise ValueError(
+                f"all_profile_dropout_prob must be in [0.0, 1.0], got {all_profile_dropout_prob}"
             )
         if not (0.0 <= bos_sample_prob <= 1.0):
             raise ValueError(f"bos_sample_prob must be in [0.0, 1.0], got {bos_sample_prob}")
@@ -489,6 +515,7 @@ class PianoSequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         self.split = split
         self.context_length = context_length
         self.use_length_tokens = bool(use_length_tokens)
+        self.use_profile_tokens = bool(use_profile_tokens)
         self.pad_to_context_length = bool(pad_to_context_length)
         self._prefix_len = prefix_len
         self._max_music_len = context_length - (prefix_len - 1)
@@ -504,6 +531,12 @@ class PianoSequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         self.style_dropout_prob = float(style_dropout_prob) if self.augment else 0.0
         self.length_dropout_prob = (
             float(length_dropout_prob) if (self.augment and self.use_length_tokens) else 0.0
+        )
+        self.profile_dropout_prob = (
+            float(profile_dropout_prob) if (self.augment and self.use_profile_tokens) else 0.0
+        )
+        self.all_profile_dropout_prob = (
+            float(all_profile_dropout_prob) if (self.augment and self.use_profile_tokens) else 0.0
         )
         self.piece_sampling = piece_sampling if self.augment else "chunk"
         self.composer_sampling = composer_sampling if self.augment else "natural"
@@ -522,6 +555,7 @@ class PianoSequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         self.tokenizer_config = replace(
             self.shard.tokenizer_config,
             include_length_tokens=self.use_length_tokens,
+            include_profile_tokens=self.use_profile_tokens,
         )
         self.tokenizer = PianoTokenizer(self.tokenizer_config)
         self.vocab_size = self.tokenizer.vocab_size
@@ -733,11 +767,13 @@ class PianoSequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
                     music_slice = transpose_tokens(music_slice, shift, self.tokenizer)
 
         time_scale = 1.0
+        truncated_by_stretch = False
         if self.time_stretch_range > 0.0:
             u_scale = float(torch.rand((1,), generator=self._rng).item())
             time_scale = (1.0 - self.time_stretch_range) + (2.0 * self.time_stretch_range * u_scale)
             music_slice = time_stretch_tokens(music_slice, time_scale, self.tokenizer)
             if music_slice.size > max_music_len:
+                truncated_by_stretch = True
                 if eos_anchored or (rel_end >= seq_len and start > 0):
                     # Preserve EOS at the tail when time-stretch expands an ending slice.
                     music_slice = music_slice[-max_music_len:]
@@ -761,6 +797,33 @@ class PianoSequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
                     assert self.tokenizer.length_unspec_id is not None
                     length_token = self.tokenizer.length_unspec_id
             prefix_tokens.append(length_token)
+
+        if self.use_profile_tokens:
+            drop_all_profiles = (
+                self.all_profile_dropout_prob > 0.0
+                and float(torch.rand((1,), generator=self._rng).item())
+                < self.all_profile_dropout_prob
+            )
+            if drop_all_profiles:
+                profile_tokens = list(self.tokenizer.profile_unspec_tokens())
+            else:
+                is_complete_piece = (
+                    start == 0 and window_end == seq_end and not truncated_by_stretch
+                )
+                profile_labels = extract_profile_labels_from_tokens(
+                    music_slice,
+                    self.tokenizer,
+                    is_complete_piece=is_complete_piece,
+                )
+                profile_tokens = list(self.tokenizer.profiles_to_tokens(profile_labels))
+                if self.profile_dropout_prob > 0.0:
+                    drop_draws = torch.rand(
+                        (len(PROFILE_GROUP_ORDER),), generator=self._rng
+                    )
+                    for slot_idx, group in enumerate(PROFILE_GROUP_ORDER):
+                        if float(drop_draws[slot_idx].item()) < self.profile_dropout_prob:
+                            profile_tokens[slot_idx] = self.tokenizer.profile_unspec_ids[group]
+            prefix_tokens.extend(profile_tokens)
 
         valid_len = int(music_slice.size)
         prefix_len = len(prefix_tokens)

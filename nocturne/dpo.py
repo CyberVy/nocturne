@@ -4,7 +4,7 @@ Single concern owner for:
   - Musical quality & duration/EOS scoring of candidate MIDI token sequences
   - Preference pair schema & serialization (.pt + human-readable .jsonl manifest)
   - Token-level log-probability computation over generated music tokens (masking
-    PAD, BOS, STYLE_*, LENGTH_*, and prompt prefix tokens)
+    PAD, BOS, STYLE_*, LENGTH_*, musical profile, and prompt prefix tokens)
   - Pure-PyTorch DPO loss with frozen reference model and optional chosen NLL regularizer
   - Single-GPU and native PyTorch DDP DPO training loop with MAESTRO val-loss monitoring
 """
@@ -264,7 +264,7 @@ def _fit_sequence_to_context(
     max_seq_len: int,
     prefix_len: int,
 ) -> tuple[list[int], int]:
-    """Fit a sequence inside ``max_seq_len`` while preserving ``[STYLE(, LENGTH)]`` and tail."""
+    """Fit a sequence inside ``max_seq_len`` while preserving static prefix and tail."""
     seq = [int(t) for t in tokens]
     if len(seq) <= max_seq_len:
         return seq, min(prompt_len, len(seq))
@@ -344,8 +344,8 @@ def build_music_completion_mask(
     """Return boolean mask ``(B, T-1)`` selecting strictly generated music & EOS targets.
 
     Masks out prompt prefix positions (``target_pos < prompt_len``), ``PAD``, ``BOS``,
-    ``STYLE_*``, and ``LENGTH_*`` tokens so log-probabilities reflect purely
-    model-generated musical decisions and organic ``EOS`` placement.
+    ``STYLE_*``, ``LENGTH_*``, and musical profile tokens so log-probabilities reflect
+    purely model-generated musical decisions and organic ``EOS`` placement.
     """
     seq_len = target_ids.size(1)
     # target_ids[:, t] corresponds to token index (t + 1) in the unshifted sequence.
@@ -360,6 +360,9 @@ def build_music_completion_mask(
     if tokenizer.has_length_tokens:
         len_end = tokenizer.length_offset + tokenizer.config.num_lengths
         mask = mask & ~((target_ids >= tokenizer.length_offset) & (target_ids < len_end))
+    if tokenizer.has_profile_tokens:
+        prof_end = tokenizer.profile_offset + tokenizer.config.num_profile_tokens
+        mask = mask & ~((target_ids >= tokenizer.profile_offset) & (target_ids < prof_end))
     return mask
 
 
@@ -627,7 +630,7 @@ def _train_dpo_loop(
         else raw_policy
     )
 
-    prefix_len = 1 + int(tokenizer.has_length_tokens)
+    prefix_len = tokenizer.prefix_length
     dataset = DPOPairDataset(
         pairs,
         max_seq_len=policy_cfg.max_seq_len,

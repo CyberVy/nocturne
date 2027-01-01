@@ -12,11 +12,15 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
+from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import mido
 import numpy as np
+
+if TYPE_CHECKING:
+    from nocturne.tokenizer import PianoTokenizer
 
 SUSTAIN_CC = 64
 MIDI_EXTENSIONS: frozenset[str] = frozenset({".mid", ".midi"})
@@ -75,6 +79,14 @@ ARC_LOG_DENS_MEAN = 2.073
 ARC_LOG_DENS_STD = 0.443
 ARC_STEADY_THRESHOLD = 0.216
 ARC_MARGIN_THRESHOLD = 0.075
+
+# Corpus-calibrated musical profile bucket thresholds (31,688-piece v3 corpus tertiles).
+PACE_TERTILE_CUTS: tuple[float, float] = (3.39, 5.15)
+TEXTURE_TERTILE_CUTS: tuple[float, float] = (1.60, 1.94)
+VOICING_TERTILE_CUTS: tuple[float, float] = (7.84, 11.53)
+VOICING_MIN_MULTI_ONSET_RATIO = 0.20
+DYNAMICS_TERTILE_CUTS: tuple[float, float] = (58.07, 66.77)
+HARMONY_TERTILE_CUTS: tuple[float, float] = (3.12, 3.33)
 
 # Precomputed zero-mean unit-norm Krumhansl-Schmuckler key template matrix (24 x 12).
 _KS_KEY_LABELS: tuple[str, ...] = tuple(
@@ -327,9 +339,9 @@ def _estimate_key_from_notes(
     return estimate_key_ks(hist)
 
 
-def _compute_pitch_class_entropy(pitches: Sequence[int]) -> float:
+def _compute_pitch_class_entropy(pitches: Sequence[int] | np.ndarray) -> float:
     """Compute Shannon entropy (in bits, 0..log2(12)) over the 12 pitch classes."""
-    if not pitches:
+    if len(pitches) == 0:
         return 0.0
     pitch_classes = np.asarray(pitches, dtype=np.int64) % 12
     counts = np.bincount(pitch_classes, minlength=12)
@@ -404,14 +416,14 @@ def compute_onset_and_voicing_stats(
         nonlocal onset_count, chord_ge2_count, chord_ge3_count, lead_sum
         onset_count += 1
         max_p = pitches[start_idx]
-        min_p = max_p
+        if end_idx - start_idx == 1:
+            top_pitches.append(max_p)
+            return
         distinct_pitches: set[int] = {max_p}
         for j in range(start_idx + 1, end_idx):
             p = pitches[j]
             if p > max_p:
                 max_p = p
-            if p < min_p:
-                min_p = p
             distinct_pitches.add(p)
         top_pitches.append(max_p)
         num_distinct = len(distinct_pitches)
@@ -522,6 +534,281 @@ def compute_energy_arc(
         arc = "FADE"
 
     return arc, (e0, e1, e2)
+
+
+def _bucket_tertile(
+    value: float,
+    cuts: tuple[float, float],
+    labels: tuple[str, str, str],
+) -> str:
+    """Classify a scalar metric into low / mid / high buckets using corpus tertile cuts."""
+    low_cut, high_cut = cuts
+    if value < low_cut:
+        return labels[0]
+    if value < high_cut:
+        return labels[1]
+    return labels[2]
+
+
+def _classify_profile_labels(
+    *,
+    note_count: int,
+    duration_sec: float,
+    onset_rate: float,
+    mean_chord_size: float,
+    multi_onset_ratio: float,
+    top_voice_vel_lead: float | None,
+    mean_velocity: float,
+    pitch_class_entropy: float,
+    energy_arc: str | None,
+    is_complete_piece: bool,
+) -> dict[str, str | None]:
+    """Map objective physical metrics onto the 6 canonical musical profile buckets."""
+    if note_count == 0:
+        return {
+            "pace": None,
+            "texture": None,
+            "voicing": None,
+            "dynamics": None,
+            "harmony": None,
+            "energy": None,
+        }
+
+    pace = (
+        _bucket_tertile(
+            onset_rate,
+            PACE_TERTILE_CUTS,
+            ("PACE_SLOW", "PACE_MODERATE", "PACE_FAST"),
+        )
+        if duration_sec > 0.0
+        else None
+    )
+    texture = _bucket_tertile(
+        mean_chord_size,
+        TEXTURE_TERTILE_CUTS,
+        ("TEXTURE_LINEAR", "TEXTURE_BALANCED", "TEXTURE_CHORDAL"),
+    )
+    voicing = (
+        _bucket_tertile(
+            top_voice_vel_lead,
+            VOICING_TERTILE_CUTS,
+            ("VOICING_BLENDED", "VOICING_BALANCED", "VOICING_CANTABILE"),
+        )
+        if (
+            multi_onset_ratio >= VOICING_MIN_MULTI_ONSET_RATIO
+            and top_voice_vel_lead is not None
+        )
+        else None
+    )
+    dynamics = _bucket_tertile(
+        mean_velocity,
+        DYNAMICS_TERTILE_CUTS,
+        ("DYNAMICS_SOFT", "DYNAMICS_MODERATE", "DYNAMICS_BOLD"),
+    )
+    harmony = _bucket_tertile(
+        pitch_class_entropy,
+        HARMONY_TERTILE_CUTS,
+        ("HARMONY_DIATONIC", "HARMONY_COLORFUL", "HARMONY_CHROMATIC"),
+    )
+    energy = (
+        f"ENERGY_{energy_arc}"
+        if (is_complete_piece and energy_arc is not None)
+        else None
+    )
+    return {
+        "pace": pace,
+        "texture": texture,
+        "voicing": voicing,
+        "dynamics": dynamics,
+        "harmony": harmony,
+        "energy": energy,
+    }
+
+
+def classify_midi_profile_labels(
+    metrics: MidiMetrics,
+    *,
+    is_complete_piece: bool = True,
+) -> dict[str, str | None]:
+    """Classify a ``MidiMetrics`` summary into the 6 canonical musical profile buckets."""
+    return _classify_profile_labels(
+        note_count=metrics.note_count,
+        duration_sec=metrics.duration_sec,
+        onset_rate=metrics.onset_rate,
+        mean_chord_size=metrics.mean_chord_size,
+        multi_onset_ratio=metrics.multi_onset_ratio,
+        top_voice_vel_lead=metrics.top_voice_vel_lead,
+        mean_velocity=metrics.mean_velocity,
+        pitch_class_entropy=metrics.pitch_class_entropy,
+        energy_arc=metrics.energy_arc,
+        is_complete_piece=is_complete_piece,
+    )
+
+
+@lru_cache(maxsize=16)
+def _get_token_profile_luts(
+    vocab_size: int,
+    time_shift_offset: int,
+    time_shift_bins_ms: tuple[int, ...],
+    velocity_bins: tuple[int, ...],
+    duration_bins_ms: tuple[int, ...],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Build cached read-only lookup arrays for fast vectorized token-stream profiling."""
+    ts_lut = np.zeros(vocab_size, dtype=np.int64)
+    ts_lut[time_shift_offset : time_shift_offset + len(time_shift_bins_ms)] = time_shift_bins_ms
+    ts_lut.setflags(write=False)
+
+    vel_bins_arr = np.asarray(velocity_bins, dtype=np.int64)
+    vel_bins_arr.setflags(write=False)
+
+    dur_bins_arr = np.asarray(duration_bins_ms, dtype=np.int64)
+    dur_bins_arr.setflags(write=False)
+    return ts_lut, vel_bins_arr, dur_bins_arr
+
+
+def extract_profile_labels_from_tokens(
+    token_ids: Sequence[int] | np.ndarray,
+    tokenizer: PianoTokenizer,
+    is_complete_piece: bool = True,
+) -> dict[str, str | None]:
+    """Extract canonical musical profile buckets directly from a v3 token sequence.
+
+    Mirrors ``classify_midi_profile_labels(analyze_midi(tokenizer.decode_to_midi(token_ids)))``
+    without constructing a ``mido.MidiFile`` so online dataset labeling stays fast (<2 ms per
+    4096-token window). Returns a dict keyed by lowercase profile group name
+    (``"pace"``, ``"texture"``, ``"voicing"``, ``"dynamics"``, ``"harmony"``, ``"energy"``)
+    mapping to canonical token names (e.g. ``"PACE_MODERATE"``) or ``None`` for UNSPEC.
+    """
+    arr = np.asarray(token_ids, dtype=np.int64)
+    if arr.ndim != 1:
+        raise ValueError(f"token_ids must be 1D, got shape {arr.shape}")
+
+    if arr.size > 0:
+        eos_positions = np.flatnonzero(arr == tokenizer.eos_id)
+        if eos_positions.size > 0:
+            arr = arr[: int(eos_positions[0])]
+
+    if arr.size == 0:
+        return _classify_profile_labels(
+            note_count=0,
+            duration_sec=0.0,
+            onset_rate=0.0,
+            mean_chord_size=0.0,
+            multi_onset_ratio=0.0,
+            top_voice_vel_lead=None,
+            mean_velocity=0.0,
+            pitch_class_entropy=0.0,
+            energy_arc=None,
+            is_complete_piece=is_complete_piece,
+        )
+
+    min_tok = int(arr.min())
+    max_tok = int(arr.max())
+    if min_tok < 0 or max_tok >= tokenizer.vocab_size:
+        raise ValueError(
+            f"Token ID out of range [0, {tokenizer.vocab_size}): min={min_tok}, max={max_tok}"
+        )
+
+    note_on_offset = tokenizer.note_on_offset
+    dur_offset = tokenizer.duration_offset
+    note_pos = np.flatnonzero((arr >= note_on_offset) & (arr < dur_offset))
+    note_count = int(note_pos.size)
+    if note_count == 0:
+        return _classify_profile_labels(
+            note_count=0,
+            duration_sec=0.0,
+            onset_rate=0.0,
+            mean_chord_size=0.0,
+            multi_onset_ratio=0.0,
+            top_voice_vel_lead=None,
+            mean_velocity=0.0,
+            pitch_class_entropy=0.0,
+            energy_arc=None,
+            is_complete_piece=is_complete_piece,
+        )
+
+    ts_lut, vel_bins_arr, dur_bins_arr = _get_token_profile_luts(
+        tokenizer.vocab_size,
+        tokenizer.time_shift_offset,
+        tokenizer.time_shift_bins_ms,
+        tokenizer.velocity_bins,
+        tokenizer.duration_bins_ms,
+    )
+    cum_ticks = np.cumsum(ts_lut[arr], dtype=np.int64)
+    final_current_tick = int(cum_ticks[-1])
+    note_onset_ticks = cum_ticks[note_pos]
+
+    vel_offset = tokenizer.velocity_offset
+    default_dur_ms = tokenizer.config.default_duration_ms
+    max_dur_ms = max(tokenizer.duration_bins_ms[-1], default_dur_ms)
+    cutoff_tick = final_current_tick - max_dur_ms
+    tail_start = int(np.searchsorted(note_onset_ticks, cutoff_tick, side="right"))
+
+    final_tick = final_current_tick
+    if tail_start < note_count:
+        seen_pitches: set[int] = set()
+        arr_len = int(arr.size)
+        for idx in range(note_count - 1, tail_start - 1, -1):
+            pos = int(note_pos[idx])
+            pitch_tok = int(arr[pos])
+            if pitch_tok in seen_pitches:
+                continue
+            seen_pitches.add(pitch_tok)
+            next_pos = pos + 1
+            if next_pos < arr_len:
+                next_tok = int(arr[next_pos])
+                if dur_offset <= next_tok < vel_offset:
+                    dur_ms = int(dur_bins_arr[next_tok - dur_offset])
+                else:
+                    dur_ms = default_dur_ms
+            else:
+                dur_ms = default_dur_ms
+            end_tick = int(note_onset_ticks[idx]) + dur_ms
+            if end_tick > final_tick:
+                final_tick = end_tick
+
+    duration_sec = final_tick / 1000.0
+    note_pitches = (arr[note_pos] - note_on_offset) + tokenizer.config.min_pitch
+
+    ts_offset = tokenizer.time_shift_offset
+    vel_pos = np.flatnonzero((arr >= vel_offset) & (arr < ts_offset))
+    default_vel = int(vel_bins_arr[tokenizer.config.num_velocity_bins // 2])
+    if vel_pos.size == 0:
+        note_velocities = np.full(note_count, default_vel, dtype=np.int64)
+    else:
+        vel_lookup = np.empty(vel_pos.size + 1, dtype=np.int64)
+        vel_lookup[0] = default_vel
+        vel_lookup[1:] = vel_bins_arr[arr[vel_pos] - vel_offset]
+        note_velocities = vel_lookup[np.searchsorted(vel_pos, note_pos, side="right")]
+
+    onset_times_sec = (note_onset_ticks * 0.001).tolist()
+    pitches_list = note_pitches.tolist()
+    velocities_list = note_velocities.tolist()
+
+    onset_stats = compute_onset_and_voicing_stats(
+        onset_times_sec,
+        pitches_list,
+        velocities_list,
+    )
+    onset_rate = onset_stats.onset_count / duration_sec if duration_sec > 0.0 else 0.0
+    mean_velocity = float(np.mean(note_velocities))
+    pitch_class_entropy = _compute_pitch_class_entropy(note_pitches)
+    energy_arc: str | None = None
+    if is_complete_piece:
+        energy_arc, _ = compute_energy_arc(onset_times_sec, velocities_list)
+
+    return _classify_profile_labels(
+        note_count=note_count,
+        duration_sec=duration_sec,
+        onset_rate=onset_rate,
+        mean_chord_size=onset_stats.mean_chord_size,
+        multi_onset_ratio=onset_stats.multi_onset_ratio,
+        top_voice_vel_lead=onset_stats.top_voice_vel_lead,
+        mean_velocity=mean_velocity,
+        pitch_class_entropy=pitch_class_entropy,
+        energy_arc=energy_arc,
+        is_complete_piece=is_complete_piece,
+    )
 
 
 def analyze_midi(
