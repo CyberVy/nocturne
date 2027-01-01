@@ -2,7 +2,7 @@
 tokenize -> train (257 --no-length-tokens) -> auto-resume -> export -> warm-start
 (257 -> 262 with LENGTH_* & balanced composer sampling; 262 -> 288 with 6-group musical
 profile tokens) -> generate (80-composer transliterations, batched KV-cache/CFG/DRY/
-prompt-midi/target-duration/profile conditioning) -> evaluate -> DPO, plus multi-corpus
+prompt-midi/target-duration/profile conditioning) -> evaluate, plus multi-corpus
 preparation (MAESTRO + ATEPP + Aria) and progressive RoPE context extension.
 """
 
@@ -141,7 +141,7 @@ def _assert_valid_midi(path: Path, *, require_notes: bool = False) -> None:
         assert len(note_ons) >= 1
 
 
-def test_v3_cli_pipeline_tokenize_train_resume_export_generate_evaluate_dpo(
+def test_v3_cli_pipeline_tokenize_train_resume_export_generate_evaluate(
     tmp_path: Path,
 ) -> None:
     maestro_root = _create_mini_maestro(tmp_path / "maestro")
@@ -638,130 +638,6 @@ def test_v3_cli_pipeline_tokenize_train_resume_export_generate_evaluate_dpo(
             "repeated_pattern_flag",
         ):
             assert key in entry
-
-    # 10) Black-box CPU DPO alignment pipeline on v3 262-vocab checkpoint:
-    #     build_dpo_pairs -> verify v3 LENGTH_* prefix -> train_dpo -> generate.
-    dpo_pairs_pt = tmp_path / "dpo_pairs" / "pairs.pt"
-    pairs_proc = _run_cli(
-        "scripts/build_dpo_pairs.py",
-        "--checkpoint",
-        str(v3_inf_ckpt),
-        "--output",
-        str(dpo_pairs_pt),
-        "--styles",
-        "chopin",
-        "--prompt-midis",
-        str(motif_path),
-        "--prompt-styles",
-        "Tschaikowsky",
-        "--target-durations",
-        "1.5",
-        "--num-candidates",
-        "3",
-        "--min-margin",
-        "0.0",
-        "--max-new-tokens",
-        "20",
-        "--min-new-tokens",
-        "4",
-        "--prompt-max-tokens",
-        "8",
-        "--temperature",
-        "0.95",
-        "--cfg-scale",
-        "1.3",
-        "--seed",
-        "31",
-        "--device",
-        "cpu",
-    )
-    assert "saved" in pairs_proc.stdout
-    assert dpo_pairs_pt.is_file()
-    assert dpo_pairs_pt.with_suffix(".jsonl").is_file()
-
-    # Verify saved pairs carry v3 tokenizer_config and [STYLE, LENGTH_SHORT, BOS, ...] prefixes.
-    pairs_payload = torch.load(dpo_pairs_pt, map_location="cpu", weights_only=False)
-    assert pairs_payload["tokenizer_config"]["version"] == "v3"
-    assert pairs_payload["tokenizer_config"]["include_length_tokens"] is True
-    assert len(pairs_payload["pairs"]) >= 1
-    for pair in pairs_payload["pairs"]:
-        assert pair["prompt_len"] >= 3
-        for seq_key in ("chosen_tokens", "rejected_tokens"):
-            seq = pair[seq_key]
-            assert 3 <= seq[0] <= 83  # STYLE_*
-            assert seq[1] == 258  # LENGTH_SHORT (1.5s < 180s)
-            assert seq[2] == 1  # BOS
-
-    dpo_ckpt_dir = tmp_path / "checkpoints_dpo"
-    dpo_proc = _run_cli(
-        "scripts/train_dpo.py",
-        "--init-from",
-        str(v3_inf_ckpt),
-        "--pairs",
-        str(dpo_pairs_pt),
-        "--output-dir",
-        str(dpo_ckpt_dir),
-        "--beta",
-        "0.1",
-        "--nll-weight",
-        "0.05",
-        "--lr",
-        "5e-5",
-        "--min-lr",
-        "5e-6",
-        "--warmup-steps",
-        "1",
-        "--batch-size",
-        "1",
-        "--grad-accum-steps",
-        "1",
-        "--max-steps",
-        "2",
-        "--gradient-checkpointing",
-        "--val-token-dir",
-        str(token_dir),
-        "--val-max-batches",
-        "2",
-        "--eval-interval",
-        "2",
-        "--log-interval",
-        "1",
-        "--precision",
-        "fp32",
-        "--device",
-        "cpu",
-    )
-    assert "final_step=2" in dpo_proc.stdout
-    dpo_inf_ckpt = dpo_ckpt_dir / "best_inference.pt"
-    assert dpo_inf_ckpt.is_file()
-    assert (dpo_ckpt_dir / "metrics.jsonl").is_file()
-    dpo_payload = torch.load(dpo_inf_ckpt, map_location="cpu", weights_only=False)
-    assert dpo_payload["model_config"]["vocab_size"] == 262
-    assert dpo_payload["tokenizer_config"]["include_length_tokens"] is True
-
-    dpo_gen_mid = tmp_path / "dpo_generated.mid"
-    dpo_gen_proc = _run_cli(
-        "scripts/generate.py",
-        "--checkpoint",
-        str(dpo_inf_ckpt),
-        "--output",
-        str(dpo_gen_mid),
-        "--style",
-        "chopin",
-        "--target-duration-sec",
-        "1.5",
-        "--cfg-scale",
-        "1.3",
-        "--max-new-tokens",
-        "20",
-        "--seed",
-        "17",
-        "--device",
-        "cpu",
-    )
-    assert "style=COMPOSER_CHOPIN" in dpo_gen_proc.stdout
-    assert "length=LENGTH_SHORT" in dpo_gen_proc.stdout
-    _assert_valid_midi(dpo_gen_mid)
 
 
 def test_long_context_rope_extension_and_sampling_guards_e2e(tmp_path: Path) -> None:

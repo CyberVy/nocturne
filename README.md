@@ -197,7 +197,7 @@ Resume or warm-start:
 - `--resume checkpoints/.../latest.pt` (or `--auto-resume`): exact state resume (model, optimizer, scaler, step).
 - `--init-from checkpoints/.../best_inference.pt`: load weights only with fresh optimizer and step 0 (for stage transitions and context extension).
 
-### Evaluate & DPO Alignment
+### Evaluate
 
 Run the 12-sample generation + symbolic quality metrics suite:
 
@@ -208,19 +208,6 @@ python3 scripts/eval_suite.py \
   --max-new-tokens 8186 \
   --dry-multiplier 0.8 --dry-penalty-last-n 8192 \
   --render-mp3
-```
-
-Build preference pairs and run pure-PyTorch DPO fine-tuning:
-
-```bash
-python3 scripts/build_dpo_pairs.py \
-  --checkpoint checkpoints/large_s3_ctx8192/best_inference.pt \
-  --output data/dpo_pairs/pairs.pt
-
-python3 scripts/train_dpo.py \
-  --init-from checkpoints/large_s3_ctx8192/best_inference.pt \
-  --pairs data/dpo_pairs/pairs.pt \
-  --output-dir checkpoints/large_s4_dpo
 ```
 
 ## Remote GPU Workflow (`rexec`)
@@ -304,8 +291,8 @@ Override the remote workspace directory via `--remote-dir` or `NOCTURNE_REMOTE_D
 
 ## Repository Layout
 
-- `nocturne/`: Core package (`tokenizer.py`, `model.py`, `train.py`, `generate.py`, `dpo.py`, `metrics.py`, `render.py`, `data/`).
-- `scripts/`: CLI entry points for corpus download/prep, training, generation, rendering, evaluation, DPO, HF Hub sync, and `rexec` orchestration.
+- `nocturne/`: Core package (`tokenizer.py`, `model.py`, `train.py`, `generate.py`, `metrics.py`, `render.py`, `data/`).
+- `scripts/`: CLI entry points for corpus download/prep, training, generation, rendering, evaluation, HF Hub sync, and `rexec` orchestration.
 - `prompts/`: Curated held-out `.mid` opening motifs for cross-checkpoint evaluation.
 - `e2e/`: CPU-runnable end-to-end tests (`pytest`).
 
