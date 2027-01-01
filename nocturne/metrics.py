@@ -66,7 +66,7 @@ ONSET_CLUSTER_EPS_SEC = 1e-9
 
 # Macro 3-segment energy arc constants calibrated on 26,243 complete v3 corpus pieces
 # (<= 16384 tokens, >= 60s): E = 0.5 * z(Vel) + 0.5 * z(log1p(Dens)).
-ENERGY_ARC_NAMES: tuple[str, ...] = ("STEADY", "ARCH", "BUILD", "FADE", "U_SHAPE")
+ENERGY_ARC_NAMES: tuple[str, ...] = ("STEADY", "ARCH", "VALLEY", "RISE", "FADE")
 ARC_MIN_NOTES = 30
 ARC_MIN_SPAN_SEC = 30.0
 ARC_VEL_MEAN = 60.71
@@ -173,7 +173,7 @@ class MidiMetrics:
       ``DEFAULT_ONSET_CLUSTER_SEC`` (40 ms) into rhythmic onset clusters.
     - ``energy_arc`` and ``energy_segments`` classify 3-segment (open/mid/end)
       standardized composite energy ``0.5 * z(Vel) + 0.5 * z(log1p(Dens))``
-      into ``STEADY | ARCH | BUILD | FADE | U_SHAPE``.
+      into ``STEADY | ARCH | VALLEY | RISE | FADE``.
     """
 
     name: str
@@ -515,9 +515,9 @@ def compute_energy_arc(
     elif (e1 - e0) >= ARC_MARGIN_THRESHOLD and (e1 - e2) >= ARC_MARGIN_THRESHOLD:
         arc = "ARCH"
     elif (e0 - e1) >= ARC_MARGIN_THRESHOLD and (e2 - e1) >= ARC_MARGIN_THRESHOLD:
-        arc = "U_SHAPE"
+        arc = "VALLEY"
     elif e2 >= e0:
-        arc = "BUILD"
+        arc = "RISE"
     else:
         arc = "FADE"
 
