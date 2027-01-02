@@ -23,9 +23,110 @@ from nocturne.tokenizer import PAD_TOKEN_ID, PianoTokenizer
 
 DEFAULT_VOCAB_SIZE = PianoTokenizer().vocab_size
 
-# Each layer caches (k, v) tensors of shape (batch_size, n_heads, cache_len, head_dim).
-LayerKVCache = tuple[torch.Tensor, torch.Tensor]
-KVCache = list[LayerKVCache]
+
+class KVCache:
+    """Pre-allocated per-layer KV cache with amortized geometric growth.
+
+    Stores ``(k, v)`` buffers of shape ``(batch_size, n_heads, capacity, head_dim)`` per
+    layer and writes new tokens in-place to avoid per-step ``torch.cat`` reallocations.
+    """
+
+    def __init__(
+        self,
+        n_layers: int,
+        max_seq_len: int,
+        *,
+        initial_capacity: int = 512,
+    ) -> None:
+        if n_layers < 1:
+            raise ValueError(f"n_layers must be >= 1, got {n_layers}")
+        if max_seq_len < 1:
+            raise ValueError(f"max_seq_len must be >= 1, got {max_seq_len}")
+        self.n_layers = n_layers
+        self.max_seq_len = max_seq_len
+        self._initial_capacity = max(1, min(initial_capacity, max_seq_len))
+        self.seq_len: int = 0
+        self.batch_size: int = 0
+        self._k: list[torch.Tensor | None] = [None] * n_layers
+        self._v: list[torch.Tensor | None] = [None] * n_layers
+
+    def __len__(self) -> int:
+        return self.n_layers
+
+    def get(self, layer_idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return read-only views of cached ``(k, v)`` up to ``self.seq_len``."""
+        k_buf, v_buf = self._k[layer_idx], self._v[layer_idx]
+        if k_buf is None or v_buf is None:
+            raise RuntimeError(f"KV cache layer {layer_idx} has not been initialized")
+        return k_buf[:, :, : self.seq_len], v_buf[:, :, : self.seq_len]
+
+    def update(
+        self,
+        layer_idx: int,
+        k: torch.Tensor,
+        v: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Write new ``(k, v)`` at ``self.seq_len`` and return views up to ``new_len``."""
+        if k.shape != v.shape:
+            raise ValueError(
+                f"KV cache layer {layer_idx} shape mismatch: k={tuple(k.shape)}, v={tuple(v.shape)}"
+            )
+        batch_size, n_heads, added, head_dim = k.shape
+        past_len = self.seq_len
+        new_len = past_len + added
+        if new_len > self.max_seq_len:
+            raise ValueError(
+                f"KV cache length {new_len} exceeds max_seq_len ({self.max_seq_len})"
+            )
+
+        k_buf, v_buf = self._k[layer_idx], self._v[layer_idx]
+        if k_buf is None or v_buf is None:
+            cap = self._initial_capacity
+            while cap < new_len:
+                cap = min(self.max_seq_len, cap * 2)
+            k_buf = torch.empty(
+                (batch_size, n_heads, cap, head_dim), dtype=k.dtype, device=k.device
+            )
+            v_buf = torch.empty(
+                (batch_size, n_heads, cap, head_dim), dtype=v.dtype, device=v.device
+            )
+            self._k[layer_idx] = k_buf
+            self._v[layer_idx] = v_buf
+        elif new_len > k_buf.size(2):
+            cap = k_buf.size(2)
+            while cap < new_len:
+                cap = min(self.max_seq_len, cap * 2)
+            new_k = torch.empty(
+                (batch_size, n_heads, cap, head_dim), dtype=k_buf.dtype, device=k_buf.device
+            )
+            new_v = torch.empty(
+                (batch_size, n_heads, cap, head_dim), dtype=v_buf.dtype, device=v_buf.device
+            )
+            new_k[:, :, :past_len].copy_(k_buf[:, :, :past_len])
+            new_v[:, :, :past_len].copy_(v_buf[:, :, :past_len])
+            k_buf, v_buf = new_k, new_v
+            self._k[layer_idx] = k_buf
+            self._v[layer_idx] = v_buf
+
+        k_buf[:, :, past_len:new_len] = k
+        v_buf[:, :, past_len:new_len] = v
+        return k_buf[:, :, :new_len], v_buf[:, :, :new_len]
+
+    def advance(self, added: int, batch_size: int) -> None:
+        """Commit ``added`` written tokens across all layers."""
+        self.seq_len += added
+        self.batch_size = batch_size
+
+    def truncate_batch(self, keep_rows: int) -> None:
+        """Retain only the first ``keep_rows`` batch rows, freeing dropped branch memory."""
+        if keep_rows < 1 or (self.batch_size > 0 and keep_rows > self.batch_size):
+            raise ValueError(f"keep_rows ({keep_rows}) out of range [1, {self.batch_size}]")
+        for idx in range(self.n_layers):
+            k_buf, v_buf = self._k[idx], self._v[idx]
+            if k_buf is not None and v_buf is not None:
+                self._k[idx] = k_buf[:keep_rows].clone()
+                self._v[idx] = v_buf[:keep_rows].clone()
+        self.batch_size = keep_rows
 
 # Named architecture presets for ModelConfig.from_preset().
 MODEL_PRESETS: dict[str, dict[str, Any]] = {
@@ -208,9 +309,10 @@ class CausalSelfAttention(nn.Module):
         rope_cos: torch.Tensor,
         rope_sin: torch.Tensor,
         *,
-        kv_cache: LayerKVCache | None = None,
+        kv_cache: KVCache | None = None,
+        layer_idx: int = 0,
         use_cache: bool = False,
-    ) -> tuple[torch.Tensor, LayerKVCache | None]:
+    ) -> torch.Tensor:
         batch_size, seq_len, d_model = x.shape
 
         q, k, v = self.qkv_proj(x).chunk(3, dim=-1)
@@ -218,18 +320,19 @@ class CausalSelfAttention(nn.Module):
         k = k.view(batch_size, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
         v = v.view(batch_size, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
 
-        # Rotate Q and K at their absolute positions before appending to past KV cache.
+        # Rotate Q and K at their absolute positions before writing to KV cache.
         q = apply_rotary_emb(q, rope_cos, rope_sin)
         k = apply_rotary_emb(k, rope_cos, rope_sin)
 
         past_len = 0
         if kv_cache is not None:
-            past_k, past_v = kv_cache
-            past_len = past_k.size(2)
-            k = torch.cat([past_k, k], dim=2)
-            v = torch.cat([past_v, v], dim=2)
-
-        present_kv: LayerKVCache | None = (k, v) if use_cache else None
+            past_len = kv_cache.seq_len
+            if use_cache:
+                k, v = kv_cache.update(layer_idx, k, v)
+            elif past_len > 0:
+                past_k, past_v = kv_cache.get(layer_idx)
+                k = torch.cat([past_k, k], dim=2)
+                v = torch.cat([past_v, v], dim=2)
 
         attn_mask: torch.Tensor | None = None
         if past_len == 0:
@@ -255,7 +358,7 @@ class CausalSelfAttention(nn.Module):
         )
 
         attn_out = attn_out.transpose(1, 2).contiguous().view(batch_size, seq_len, d_model)
-        return self.resid_dropout(self.out_proj(attn_out)), present_kv
+        return self.resid_dropout(self.out_proj(attn_out))
 
 
 class SwiGLUFeedForward(nn.Module):
@@ -287,19 +390,21 @@ class TransformerBlock(nn.Module):
         x: torch.Tensor,
         rope_cos: torch.Tensor,
         rope_sin: torch.Tensor,
-        kv_cache: LayerKVCache | None = None,
+        kv_cache: KVCache | None = None,
+        layer_idx: int = 0,
         use_cache: bool = False,
-    ) -> tuple[torch.Tensor, LayerKVCache | None]:
-        attn_out, present_kv = self.attn(
+    ) -> torch.Tensor:
+        attn_out = self.attn(
             self.ln_1(x),
             rope_cos,
             rope_sin,
             kv_cache=kv_cache,
+            layer_idx=layer_idx,
             use_cache=use_cache,
         )
         x = x + attn_out
         x = x + self.mlp(self.ln_2(x))
-        return x, present_kv
+        return x
 
 
 class PianoTransformer(nn.Module):
@@ -392,25 +497,22 @@ class PianoTransformer(nn.Module):
         if seq_len == 0:
             raise ValueError("input_ids sequence length must be >= 1")
 
+        if kv_cache is None and use_cache:
+            kv_cache = KVCache(self.config.n_layers, self.config.max_seq_len)
+
         past_len = 0
         if kv_cache is not None:
-            if len(kv_cache) != self.config.n_layers:
+            if kv_cache.n_layers != self.config.n_layers:
                 raise ValueError(
-                    f"kv_cache length ({len(kv_cache)}) must match n_layers "
+                    f"kv_cache n_layers ({kv_cache.n_layers}) must match model n_layers "
                     f"({self.config.n_layers})"
                 )
-            past_len = kv_cache[0][0].size(2)
-            for layer_idx, (past_k, past_v) in enumerate(kv_cache):
-                if past_k.shape != past_v.shape or past_k.size(0) != batch_size:
-                    raise ValueError(
-                        f"kv_cache layer {layer_idx} shape mismatch: "
-                        f"k={tuple(past_k.shape)}, v={tuple(past_v.shape)}, batch={batch_size}"
-                    )
-                if past_k.size(2) != past_len:
-                    raise ValueError(
-                        f"kv_cache layer {layer_idx} cache_len ({past_k.size(2)}) != "
-                        f"layer 0 cache_len ({past_len})"
-                    )
+            if kv_cache.seq_len > 0 and kv_cache.batch_size != batch_size:
+                raise ValueError(
+                    f"kv_cache batch_size ({kv_cache.batch_size}) does not match "
+                    f"input batch_size ({batch_size})"
+                )
+            past_len = kv_cache.seq_len
 
         total_len = past_len + seq_len
         if total_len > self.config.max_seq_len:
@@ -430,30 +532,30 @@ class PianoTransformer(nn.Module):
             and torch.is_grad_enabled()
         )
 
-        present_kv_cache: KVCache = []
         for layer_idx, block in enumerate(self.blocks):
-            layer_cache = kv_cache[layer_idx] if kv_cache is not None else None
             if use_checkpoint:
-                hidden, present_kv = checkpoint(
+                hidden = checkpoint(
                     block,
                     hidden,
                     rope_cos,
                     rope_sin,
-                    layer_cache,
+                    None,
+                    layer_idx,
                     False,
                     use_reentrant=False,
                 )
             else:
-                hidden, present_kv = block(
+                hidden = block(
                     hidden,
                     rope_cos,
                     rope_sin,
-                    kv_cache=layer_cache,
+                    kv_cache=kv_cache,
+                    layer_idx=layer_idx,
                     use_cache=use_cache,
                 )
-            if use_cache:
-                assert present_kv is not None
-                present_kv_cache.append(present_kv)
+        if use_cache:
+            assert kv_cache is not None
+            kv_cache.advance(seq_len, batch_size)
 
         hidden = self.ln_final(hidden)
         logits = self.lm_head(hidden)
@@ -471,7 +573,8 @@ class PianoTransformer(nn.Module):
             )
 
         if use_cache:
-            return logits, loss, present_kv_cache
+            assert kv_cache is not None
+            return logits, loss, kv_cache
         return logits, loss
 
     def count_parameters(self, *, trainable_only: bool = True) -> int:

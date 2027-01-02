@@ -26,6 +26,7 @@ from nocturne.tokenizer import (
 )
 
 _DRY_MAX_PENALTY = 1e6
+INFERENCE_PRECISIONS: tuple[str, ...] = ("auto", "fp32", "fp16", "bf16")
 _VALID_STYLE_BLENDS = ("poe", "moe")
 _VALID_STYLE_INTERPS = ("cosine", "linear", "step")
 _VALID_STYLE_PRESETS = ("constant", "arch", "fade", "cycle")
@@ -582,9 +583,39 @@ def resolve_device(device: str | torch.device = "auto") -> torch.device:
     return torch.device(device)
 
 
+def _has_native_cuda_bf16() -> bool:
+    """Return True only when the active CUDA GPU supports hardware (non-emulated) BF16."""
+    try:
+        return bool(torch.cuda.is_bf16_supported(including_emulation=False))
+    except TypeError:
+        return bool(torch.cuda.is_bf16_supported())
+
+
+def resolve_inference_dtype(precision: str, device: torch.device) -> torch.dtype:
+    """Resolve inference precision ('auto', 'fp32', 'fp16', 'bf16') to a torch.dtype."""
+    if precision not in INFERENCE_PRECISIONS:
+        raise ValueError(f"precision must be one of {INFERENCE_PRECISIONS}, got {precision!r}")
+    if precision == "fp32":
+        return torch.float32
+    if precision == "auto":
+        if device.type == "cuda":
+            return torch.bfloat16 if _has_native_cuda_bf16() else torch.float16
+        if device.type == "mps":
+            return torch.float16
+        return torch.float32
+    if precision == "fp16":
+        if device.type == "cpu":
+            raise ValueError(
+                "Precision 'fp16' is not supported on CPU; use 'fp32', 'bf16', or 'auto'"
+            )
+        return torch.float16
+    return torch.bfloat16
+
+
 def load_checkpoint_for_generation(
     checkpoint_path: str | Path,
     device: str | torch.device = "auto",
+    precision: str = "auto",
 ) -> tuple[PianoTransformer, PianoTokenizer]:
     """Load a PianoTransformer and matching PianoTokenizer from a training checkpoint.
 
@@ -599,7 +630,8 @@ def load_checkpoint_for_generation(
         raise FileNotFoundError(f"Checkpoint not found: {path}")
 
     resolved_device = resolve_device(device)
-    checkpoint = torch.load(path, map_location=resolved_device, weights_only=False)
+    resolved_dtype = resolve_inference_dtype(precision, resolved_device)
+    checkpoint = torch.load(path, map_location="cpu", weights_only=False)
     if not isinstance(checkpoint, dict):
         raise TypeError(f"Expected checkpoint dict in {path}, got {type(checkpoint).__name__}")
     for required_key in ("model_config", "model_state_dict"):
@@ -622,7 +654,11 @@ def load_checkpoint_for_generation(
 
     model = PianoTransformer(model_config)
     model.load_state_dict(checkpoint["model_state_dict"])
-    model.to(resolved_device)
+    model.to(device=resolved_device, dtype=resolved_dtype)
+    if resolved_dtype != torch.float32:
+        # Keep precomputed RoPE tables in float32 for accurate long-context rotation.
+        model.rope_cos = model.rope_cos.float()
+        model.rope_sin = model.rope_sin.float()
     model.eval()
     return model, tokenizer
 
@@ -1477,7 +1513,7 @@ def generate_tokens(
                 active_cfg = False
                 if kv_cache is not None:
                     keep_rows = num_style_branches * batch_size
-                    kv_cache = [(k[:keep_rows], v[:keep_rows]) for k, v in kv_cache]
+                    kv_cache.truncate_batch(keep_rows)
 
             branch_style_ids = (
                 (*style_token_ids, style_uncond_id) if active_cfg else style_token_ids
@@ -1521,7 +1557,7 @@ def generate_tokens(
 
             last_logits = logits[:, -1, :]
             if num_branches == 1:
-                next_logits = last_logits
+                next_logits = last_logits.float()
             else:
                 branch_logits = last_logits.float().view(num_branches, batch_size, vocab_size)
                 style_logits = branch_logits[:num_style_branches]

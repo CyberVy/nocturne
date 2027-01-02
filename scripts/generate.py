@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 
 from nocturne.generate import (
+    INFERENCE_PRECISIONS,
     GenerationConfig,
     compute_sequence_duration_sec,
     encode_prompt_midi,
@@ -304,10 +305,23 @@ def main(argv: list[str] | None = None) -> int:
         default="auto",
         help="Compute device: auto, cpu, cuda, or mps (default: auto).",
     )
+    parser.add_argument(
+        "--precision",
+        choices=INFERENCE_PRECISIONS,
+        default="auto",
+        help=(
+            "Inference precision: auto (bf16/fp16 on CUDA, fp16 on MPS, fp32 on CPU), "
+            "fp32, fp16, or bf16 (default: auto)."
+        ),
+    )
     args = parser.parse_args(argv)
 
     device = resolve_device(args.device)
-    model, tokenizer = load_checkpoint_for_generation(args.checkpoint, device=device)
+    model, tokenizer = load_checkpoint_for_generation(
+        args.checkpoint,
+        device=device,
+        precision=args.precision,
+    )
 
     prefix_len = tokenizer.prefix_length
     prompt_tokens: list[int] | None = None
@@ -427,8 +441,10 @@ def main(argv: list[str] | None = None) -> int:
         if prompt_tokens is not None
         else f"from-scratch ({resolved_style}+BOS)"
     )
+    precision_label = str(next(model.parameters()).dtype).replace("torch.", "")
     print(
-        f"Generating {args.num_samples} sample(s) on {device} | {prompt_desc} | "
+        f"Generating {args.num_samples} sample(s) on {device} ({precision_label}) | "
+        f"{prompt_desc} | "
         f"style={resolved_style}{cond_desc}, {cfg_desc}, "
         f"max_new_tokens={config.max_new_tokens}, temp={config.temperature}, "
         f"top_k={config.top_k}, top_p={config.top_p}, "
