@@ -2,7 +2,7 @@
 
 Single concern owner for inspecting MIDI files and batches to compute symbolic
 musical quality metrics organized across three consumer layers:
-1. Model / control features (orthogonal, source-invariant Stage 5 profile axes).
+1. Model / control features (orthogonal, source-invariant profile axes).
 2. Degeneracy guards (low-false-positive silence-loop and repetition checks).
 3. Human diagnostics (descriptive/derived stats for tables, timelines, and JSON).
 Decoupled from model generation and audio rendering.
@@ -171,7 +171,7 @@ class MidiMetrics:
     """Objective symbolic musical quality diagnostics for a single MIDI sequence.
 
     Fields are grouped into three consumer layers (kept flat for clean JSON/CLI):
-    - **Layer 1 — Model / Control Features** (Stage 5 profile axes + validity
+    - **Layer 1 — Model / Control Features** (musical profile axes + validity
       gate): orthogonal, source-invariant onset/velocity/pitch-class features
       that do not depend on MIDI ``note_off`` sustain conventions.
     - **Layer 2 — Degeneracy Guards**: low-false-positive failure detectors
@@ -203,7 +203,7 @@ class MidiMetrics:
     name: str
     path: str | None
 
-    # --- Layer 1: Model / Control Features (Stage 5 profile axes + gate) ---
+    # --- Layer 1: Model / Control Features (musical profile axes + gate) ---
     onset_rate: float = 0.0
     mean_chord_size: float = 0.0
     multi_onset_ratio: float = 0.0  # validity gate (>= 0.20) for top_voice_vel_lead
