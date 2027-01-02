@@ -623,7 +623,6 @@ def test_v3_cli_pipeline_tokenize_train_resume_export_generate_evaluate(
             "onset_rate",
             "mean_chord_size",
             "multi_onset_ratio",
-            "chord_ge3_ratio",
             "top_voice_vel_lead",
             "top_voice_repeat_ratio",
             "mean_velocity",
@@ -2145,14 +2144,20 @@ def test_silence_and_pedal_guards_cli(tmp_path: Path) -> None:
 
     guarded_metrics = analyze_midi_file(guarded_cached)
     assert guarded_metrics.note_count >= 5
-    assert guarded_metrics.max_consecutive_silence_sec <= 2.05
+    assert guarded_metrics.max_internal_silence_sec <= 2.05
 
-    # Verify MIDI never emits >1 sustain pedal event between notes or consecutive duplicates.
+    # Verify MIDI never emits >1 sustain pedal event between notes or consecutive duplicates,
+    # and never exceeds the 2.0s silence guard before the first note either.
     mid = mido.MidiFile(guarded_cached)
     silent_pedals = 0
     last_pedal_on: bool | None = None
+    leading_silence_sec = 0.0
+    seen_note = False
     for msg in mid:
+        if not seen_note:
+            leading_silence_sec += max(0.0, float(msg.time))
         if msg.type == "note_on" and msg.velocity > 0:
+            seen_note = True
             silent_pedals = 0
         elif msg.type == "control_change" and msg.control == 64:
             is_on = msg.value >= 64
@@ -2160,6 +2165,7 @@ def test_silence_and_pedal_guards_cli(tmp_path: Path) -> None:
             last_pedal_on = is_on
             silent_pedals += 1
             assert silent_pedals <= 1, f"Exceeded max_silent_pedals=1 ({silent_pedals})"
+    assert leading_silence_sec <= 2.05
 
     # 3) With EOS allowed: silence guard lets model cleanly terminate via EOS instead of stalling.
     eos_mid = tmp_path / "guarded_eos.mid"
@@ -2637,7 +2643,7 @@ def test_stage5_profile_tokens_warm_start_generate_evaluate_e2e(tmp_path: Path) 
             "note_count",
             "duration_sec",
             "onset_rate",
-            "chord_ge3_ratio",
+            "mean_chord_size",
             "top_voice_vel_lead",
             "mean_velocity",
             "pitch_class_entropy",

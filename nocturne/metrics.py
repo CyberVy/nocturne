@@ -1,9 +1,10 @@
 """Objective symbolic MIDI quality diagnostics for solo-piano evaluation.
 
-Single concern owner for inspecting MIDI files and batches to compute musical
-and structural metrics (note density, silence ratios/gaps, pitch range,
-pitch-class entropy, Krumhansl-Schmuckler key estimation and segmented tonal
-timelines, polyphony, sustain pedal rate, and degenerate loop flags).
+Single concern owner for inspecting MIDI files and batches to compute symbolic
+musical quality metrics organized across three consumer layers:
+1. Model / control features (orthogonal, source-invariant Stage 5 profile axes).
+2. Degeneracy guards (low-false-positive silence-loop and repetition checks).
+3. Human diagnostics (descriptive/derived stats for tables, timelines, and JSON).
 Decoupled from model generation and audio rendering.
 """
 
@@ -107,13 +108,14 @@ def _build_ks_matrix() -> np.ndarray:
 
 _KS_NORM_MATRIX: np.ndarray = _build_ks_matrix()
 
-# Default thresholds for degenerate generation failure flags.
-DEFAULT_SILENCE_LOOP_MAX_GAP_SEC = 5.0
+# Default thresholds for degenerate generation failure flags (calibrated on the
+# 31,688-piece v3 human piano corpus to keep real-music false positives ~1-2%).
+DEFAULT_SILENCE_LOOP_MAX_GAP_SEC = 8.0
 DEFAULT_SILENCE_LOOP_RATIO = 0.5
 DEFAULT_REPEATED_NGRAM_SIZE = 4
 DEFAULT_REPEATED_NGRAM_MIN_NOTES = 12
-DEFAULT_REPEATED_NGRAM_RATIO = 0.5
-DEFAULT_REPEATED_SAME_PITCH_RUN = 8
+DEFAULT_REPEATED_NGRAM_RATIO = 0.65
+DEFAULT_REPEATED_SAME_PITCH_RUN = 20
 
 
 @dataclass(frozen=True)
@@ -168,21 +170,31 @@ class MetricThresholds:
 class MidiMetrics:
     """Objective symbolic musical quality diagnostics for a single MIDI sequence.
 
-    Notes on time-based metrics:
+    Fields are grouped into three consumer layers (kept flat for clean JSON/CLI):
+    - **Layer 1 — Model / Control Features** (Stage 5 profile axes + validity
+      gate): orthogonal, source-invariant onset/velocity/pitch-class features
+      that do not depend on MIDI ``note_off`` sustain conventions.
+    - **Layer 2 — Degeneracy Guards**: low-false-positive failure detectors
+      (internal silence gaps, silence ratio, mechanical repetition, top-voice
+      stasis). Never expose as model conditioning tokens.
+    - **Layer 3 — Human Diagnostics**: descriptive, algebraically derived, or
+      prior-bearing fields (e.g. ``onset_count``, ``note_density = onset_rate *
+      mean_chord_size``, ``pitch_range = max_pitch - min_pitch``, KS tonal key,
+      pedal rate) presented for human readability; exclude collinear/derived
+      fields when designing downstream ML features.
+
+    Notes on key metrics:
     - ``silence_ratio`` is the fraction of ``duration_sec`` with zero active
       sounding notes (including leading, internal, and trailing silence).
-    - ``max_consecutive_silence_sec`` is the longest contiguous silent span
-      (including leading and trailing silence), whereas
-      ``max_internal_silence_sec`` measures only silent gaps bounded by note
-      events on both sides so natural trailing fadeouts do not trigger
-      ``silence_loop_flag``.
-    - ``mean_polyphony`` is the time-weighted average number of simultaneously
-      active distinct pitches over non-silent (sounding) duration so chordal
-      density is not distorted by pauses.
-    - ``onset_count``, ``onset_rate``, ``mean_chord_size``,
-      ``multi_onset_ratio``, ``chord_ge3_ratio``, ``top_voice_vel_lead``, and
-      ``top_voice_repeat_ratio`` group note-on events occurring within
-      ``DEFAULT_ONSET_CLUSTER_SEC`` (40 ms) into rhythmic onset clusters.
+    - ``max_internal_silence_sec`` measures only silent gaps bounded by note
+      events on both sides so natural leading pauses and trailing fadeouts do
+      not trigger ``silence_loop_flag``.
+    - ``onset_rate``, ``mean_chord_size``, ``multi_onset_ratio``,
+      ``top_voice_vel_lead``, and ``top_voice_repeat_ratio`` group note-on
+      events within ``DEFAULT_ONSET_CLUSTER_SEC`` (40 ms) into rhythmic onset
+      clusters. ``top_voice_vel_lead`` is gated by
+      ``multi_onset_ratio >= VOICING_MIN_MULTI_ONSET_RATIO`` (0.20) to avoid
+      noisy outliers on mostly monophonic passages.
     - ``energy_arc`` and ``energy_segments`` classify 3-segment (open/mid/end)
       standardized composite energy ``0.5 * z(Vel) + 0.5 * z(log1p(Dens))``
       into ``STEADY | ARCH | VALLEY | RISE | FADE``.
@@ -190,36 +202,38 @@ class MidiMetrics:
 
     name: str
     path: str | None
-    note_count: int
-    duration_sec: float
-    note_density: float
-    silence_ratio: float
-    max_consecutive_silence_sec: float
-    min_pitch: int | None
-    max_pitch: int | None
-    pitch_range: int
-    pitch_class_entropy: float
-    mean_polyphony: float
-    max_polyphony: int
-    pedal_event_count: int
-    pedal_event_rate: float
-    repeated_pattern_flag: bool
-    silence_loop_flag: bool
-    estimated_key: str | None = None
-    key_correlation: float = 0.0
-    onset_count: int = 0
+
+    # --- Layer 1: Model / Control Features (Stage 5 profile axes + gate) ---
     onset_rate: float = 0.0
     mean_chord_size: float = 0.0
-    multi_onset_ratio: float = 0.0
-    chord_ge3_ratio: float = 0.0
+    multi_onset_ratio: float = 0.0  # validity gate (>= 0.20) for top_voice_vel_lead
     top_voice_vel_lead: float | None = None
-    top_voice_repeat_ratio: float = 0.0
     mean_velocity: float = 0.0
-    velocity_std: float = 0.0
-    mean_pitch: float = 0.0
-    max_internal_silence_sec: float = 0.0
+    pitch_class_entropy: float = 0.0
     energy_arc: str | None = None
     energy_segments: tuple[float, float, float] | None = None
+
+    # --- Layer 2: Degeneracy Guards (quality checks; never model tokens) ---
+    silence_loop_flag: bool = False
+    repeated_pattern_flag: bool = False
+    max_internal_silence_sec: float = 0.0
+    silence_ratio: float = 0.0
+    top_voice_repeat_ratio: float = 0.0
+
+    # --- Layer 3: Human Diagnostics (derived / collinear / musicological) ---
+    note_count: int = 0
+    duration_sec: float = 0.0
+    onset_count: int = 0  # derived: onset_rate * duration_sec (~0.96 corr w/ note_count)
+    note_density: float = 0.0  # derived: onset_rate * mean_chord_size
+    velocity_std: float = 0.0
+    min_pitch: int | None = None
+    max_pitch: int | None = None
+    pitch_range: int = 0  # derived: max_pitch - min_pitch
+    mean_pitch: float = 0.0
+    estimated_key: str | None = None  # common-practice major/minor KS prior
+    key_correlation: float = 0.0
+    pedal_event_count: int = 0
+    pedal_event_rate: float = 0.0  # derived: pedal_event_count / duration_sec
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -232,7 +246,6 @@ class OnsetVoicingStats:
     onset_count: int
     mean_chord_size: float
     multi_onset_ratio: float
-    chord_ge3_ratio: float
     top_voice_vel_lead: float | None
     top_voice_repeat_ratio: float
 
@@ -271,33 +284,35 @@ class BatchMidiSummary:
     """Aggregated summary statistics across a batch of evaluated MIDI files."""
 
     file_count: int
-    total_notes: int
-    total_duration_sec: float
-    mean_note_count: float
-    mean_duration_sec: float
-    mean_note_density: float
-    mean_silence_ratio: float
-    max_consecutive_silence_sec: float
-    mean_pitch_range: float
-    mean_pitch_class_entropy: float
-    mean_polyphony: float
-    max_polyphony: int
-    mean_pedal_event_rate: float
-    repeated_pattern_count: int
-    silence_loop_count: int
-    repeated_pattern_rate: float
-    silence_loop_rate: float
+    total_notes: int = 0
+    total_duration_sec: float = 0.0
+
+    # --- Layer 1: Model / Control Feature Aggregates ---
     mean_onset_rate: float = 0.0
     mean_chord_size: float = 0.0
     mean_multi_onset_ratio: float = 0.0
-    mean_chord_ge3_ratio: float = 0.0
     mean_top_voice_vel_lead: float | None = None
-    mean_top_voice_repeat_ratio: float = 0.0
     mean_velocity: float = 0.0
-    mean_velocity_std: float = 0.0
-    mean_pitch: float = 0.0
-    max_internal_silence_sec: float = 0.0
+    mean_pitch_class_entropy: float = 0.0
     arc_counts: dict[str, int] = field(default_factory=dict)
+
+    # --- Layer 2: Degeneracy Guard Aggregates ---
+    repeated_pattern_count: int = 0
+    silence_loop_count: int = 0
+    repeated_pattern_rate: float = 0.0
+    silence_loop_rate: float = 0.0
+    max_internal_silence_sec: float = 0.0
+    mean_silence_ratio: float = 0.0
+    mean_top_voice_repeat_ratio: float = 0.0
+
+    # --- Layer 3: Human Diagnostic Aggregates ---
+    mean_note_count: float = 0.0
+    mean_duration_sec: float = 0.0
+    mean_note_density: float = 0.0
+    mean_velocity_std: float = 0.0
+    mean_pitch_range: float = 0.0
+    mean_pitch: float = 0.0
+    mean_pedal_event_rate: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -395,7 +410,6 @@ def compute_onset_and_voicing_stats(
             onset_count=0,
             mean_chord_size=0.0,
             multi_onset_ratio=0.0,
-            chord_ge3_ratio=0.0,
             top_voice_vel_lead=None,
             top_voice_repeat_ratio=0.0,
         )
@@ -405,7 +419,6 @@ def compute_onset_and_voicing_stats(
     cutoff = cluster_sec + ONSET_CLUSTER_EPS_SEC
     onset_count = 0
     chord_ge2_count = 0
-    chord_ge3_count = 0
     lead_sum = 0.0
     top_pitches: list[int] = []
 
@@ -413,7 +426,7 @@ def compute_onset_and_voicing_stats(
     cl_start_idx = 0
 
     def _finalize_cluster(start_idx: int, end_idx: int) -> None:
-        nonlocal onset_count, chord_ge2_count, chord_ge3_count, lead_sum
+        nonlocal onset_count, chord_ge2_count, lead_sum
         onset_count += 1
         max_p = pitches[start_idx]
         if end_idx - start_idx == 1:
@@ -426,11 +439,8 @@ def compute_onset_and_voicing_stats(
                 max_p = p
             distinct_pitches.add(p)
         top_pitches.append(max_p)
-        num_distinct = len(distinct_pitches)
-        if num_distinct >= 2:
+        if len(distinct_pitches) >= 2:
             chord_ge2_count += 1
-            if num_distinct >= 3:
-                chord_ge3_count += 1
             top_sum = 0.0
             top_cnt = 0
             low_sum = 0.0
@@ -459,12 +469,18 @@ def compute_onset_and_voicing_stats(
     else:
         top_voice_repeat_ratio = 0.0
 
+    multi_onset_ratio = chord_ge2_count / float(onset_count)
+    top_voice_vel_lead = (
+        (lead_sum / float(chord_ge2_count))
+        if (chord_ge2_count > 0 and multi_onset_ratio >= VOICING_MIN_MULTI_ONSET_RATIO)
+        else None
+    )
+
     return OnsetVoicingStats(
         onset_count=onset_count,
         mean_chord_size=n / float(onset_count),
-        multi_onset_ratio=chord_ge2_count / float(onset_count),
-        chord_ge3_ratio=chord_ge3_count / float(onset_count),
-        top_voice_vel_lead=(lead_sum / float(chord_ge2_count)) if chord_ge2_count > 0 else None,
+        multi_onset_ratio=multi_onset_ratio,
+        top_voice_vel_lead=top_voice_vel_lead,
         top_voice_repeat_ratio=top_voice_repeat_ratio,
     )
 
@@ -830,30 +846,20 @@ def analyze_midi(
 
     total_duration_sec = 0.0
     silent_duration_sec = 0.0
-    sounding_duration_sec = 0.0
     current_silence_sec = 0.0
-    max_consecutive_silence_sec = 0.0
     max_internal_silence_sec = 0.0
     seen_first_note = False
-    polyphony_time_integral = 0.0
-    max_polyphony = 0
     pedal_event_count = 0
 
     for msg in midi:
         delta_sec = max(0.0, float(msg.time))
-        active_polyphony = len(active_note_counts)
 
         if delta_sec > 0.0:
             total_duration_sec += delta_sec
-            if active_polyphony == 0:
+            if not active_note_counts:
                 silent_duration_sec += delta_sec
                 current_silence_sec += delta_sec
-                max_consecutive_silence_sec = max(
-                    max_consecutive_silence_sec, current_silence_sec
-                )
             else:
-                sounding_duration_sec += delta_sec
-                polyphony_time_integral += active_polyphony * delta_sec
                 current_silence_sec = 0.0
 
         if msg.is_meta:
@@ -870,7 +876,6 @@ def analyze_midi(
             note_onset_times.append(total_duration_sec)
             active_note_starts.setdefault(pitch, []).append((total_duration_sec, velocity))
             active_note_counts[pitch] = active_note_counts.get(pitch, 0) + 1
-            max_polyphony = max(max_polyphony, len(active_note_counts))
             current_silence_sec = 0.0
         elif msg.type == "note_off" or (msg.type == "note_on" and msg.velocity == 0):
             pitch = int(msg.note)
@@ -935,9 +940,6 @@ def analyze_midi(
 
     pitch_class_entropy = _compute_pitch_class_entropy(note_pitches)
     estimated_key, key_correlation = _estimate_key_from_notes(note_events)
-    mean_polyphony = (
-        polyphony_time_integral / sounding_duration_sec if sounding_duration_sec > 0.0 else 0.0
-    )
     pedal_event_rate = pedal_event_count / total_duration_sec if total_duration_sec > 0.0 else 0.0
 
     silence_loop_flag = (
@@ -960,36 +962,32 @@ def analyze_midi(
     return MidiMetrics(
         name=name,
         path=path,
-        note_count=note_count,
-        duration_sec=total_duration_sec,
-        note_density=note_density,
-        silence_ratio=silence_ratio,
-        max_consecutive_silence_sec=max_consecutive_silence_sec,
-        min_pitch=min_pitch,
-        max_pitch=max_pitch,
-        pitch_range=pitch_range,
-        pitch_class_entropy=pitch_class_entropy,
-        mean_polyphony=mean_polyphony,
-        max_polyphony=max_polyphony,
-        pedal_event_count=pedal_event_count,
-        pedal_event_rate=pedal_event_rate,
-        repeated_pattern_flag=repeated_pattern_flag,
-        silence_loop_flag=silence_loop_flag,
-        estimated_key=estimated_key,
-        key_correlation=key_correlation,
-        onset_count=onset_stats.onset_count,
         onset_rate=onset_rate,
         mean_chord_size=onset_stats.mean_chord_size,
         multi_onset_ratio=onset_stats.multi_onset_ratio,
-        chord_ge3_ratio=onset_stats.chord_ge3_ratio,
         top_voice_vel_lead=onset_stats.top_voice_vel_lead,
-        top_voice_repeat_ratio=onset_stats.top_voice_repeat_ratio,
         mean_velocity=mean_velocity,
-        velocity_std=velocity_std,
-        mean_pitch=mean_pitch,
-        max_internal_silence_sec=max_internal_silence_sec,
+        pitch_class_entropy=pitch_class_entropy,
         energy_arc=energy_arc,
         energy_segments=energy_segments,
+        silence_loop_flag=silence_loop_flag,
+        repeated_pattern_flag=repeated_pattern_flag,
+        max_internal_silence_sec=max_internal_silence_sec,
+        silence_ratio=silence_ratio,
+        top_voice_repeat_ratio=onset_stats.top_voice_repeat_ratio,
+        note_count=note_count,
+        duration_sec=total_duration_sec,
+        onset_count=onset_stats.onset_count,
+        note_density=note_density,
+        velocity_std=velocity_std,
+        min_pitch=min_pitch,
+        max_pitch=max_pitch,
+        pitch_range=pitch_range,
+        mean_pitch=mean_pitch,
+        estimated_key=estimated_key,
+        key_correlation=key_correlation,
+        pedal_event_count=pedal_event_count,
+        pedal_event_rate=pedal_event_rate,
     )
 
 
@@ -1133,27 +1131,7 @@ def summarize_midi_metrics(metrics: Sequence[MidiMetrics]) -> BatchMidiSummary:
     """Aggregate per-file ``MidiMetrics`` into a ``BatchMidiSummary``."""
     count = len(metrics)
     if count == 0:
-        return BatchMidiSummary(
-            file_count=0,
-            total_notes=0,
-            total_duration_sec=0.0,
-            mean_note_count=0.0,
-            mean_duration_sec=0.0,
-            mean_note_density=0.0,
-            mean_silence_ratio=0.0,
-            max_consecutive_silence_sec=0.0,
-            mean_pitch_range=0.0,
-            mean_pitch_class_entropy=0.0,
-            mean_polyphony=0.0,
-            max_polyphony=0,
-            mean_pedal_event_rate=0.0,
-            repeated_pattern_count=0,
-            silence_loop_count=0,
-            repeated_pattern_rate=0.0,
-            silence_loop_rate=0.0,
-            mean_onset_rate=0.0,
-            mean_chord_size=0.0,
-        )
+        return BatchMidiSummary(file_count=0)
 
     total_notes = sum(item.note_count for item in metrics)
     total_duration_sec = sum(item.duration_sec for item in metrics)
@@ -1171,33 +1149,29 @@ def summarize_midi_metrics(metrics: Sequence[MidiMetrics]) -> BatchMidiSummary:
         file_count=count,
         total_notes=total_notes,
         total_duration_sec=total_duration_sec,
-        mean_note_count=total_notes / count,
-        mean_duration_sec=total_duration_sec / count,
-        mean_note_density=sum(item.note_density for item in metrics) / count,
-        mean_silence_ratio=sum(item.silence_ratio for item in metrics) / count,
-        max_consecutive_silence_sec=max(item.max_consecutive_silence_sec for item in metrics),
-        mean_pitch_range=sum(item.pitch_range for item in metrics) / count,
+        mean_onset_rate=sum(item.onset_rate for item in metrics) / count,
+        mean_chord_size=sum(item.mean_chord_size for item in metrics) / count,
+        mean_multi_onset_ratio=sum(item.multi_onset_ratio for item in metrics) / count,
+        mean_top_voice_vel_lead=(
+            sum(valid_leads) / len(valid_leads) if valid_leads else None
+        ),
+        mean_velocity=sum(item.mean_velocity for item in metrics) / count,
         mean_pitch_class_entropy=sum(item.pitch_class_entropy for item in metrics) / count,
-        mean_polyphony=sum(item.mean_polyphony for item in metrics) / count,
-        max_polyphony=max(item.max_polyphony for item in metrics),
-        mean_pedal_event_rate=sum(item.pedal_event_rate for item in metrics) / count,
+        arc_counts=arc_counts,
         repeated_pattern_count=repeated_count,
         silence_loop_count=silence_count,
         repeated_pattern_rate=repeated_count / count,
         silence_loop_rate=silence_count / count,
-        mean_onset_rate=sum(item.onset_rate for item in metrics) / count,
-        mean_chord_size=sum(item.mean_chord_size for item in metrics) / count,
-        mean_multi_onset_ratio=sum(item.multi_onset_ratio for item in metrics) / count,
-        mean_chord_ge3_ratio=sum(item.chord_ge3_ratio for item in metrics) / count,
-        mean_top_voice_vel_lead=(
-            sum(valid_leads) / len(valid_leads) if valid_leads else None
-        ),
-        mean_top_voice_repeat_ratio=sum(item.top_voice_repeat_ratio for item in metrics) / count,
-        mean_velocity=sum(item.mean_velocity for item in metrics) / count,
-        mean_velocity_std=sum(item.velocity_std for item in metrics) / count,
-        mean_pitch=sum(item.mean_pitch for item in metrics) / count,
         max_internal_silence_sec=max(item.max_internal_silence_sec for item in metrics),
-        arc_counts=arc_counts,
+        mean_silence_ratio=sum(item.silence_ratio for item in metrics) / count,
+        mean_top_voice_repeat_ratio=sum(item.top_voice_repeat_ratio for item in metrics) / count,
+        mean_note_count=total_notes / count,
+        mean_duration_sec=total_duration_sec / count,
+        mean_note_density=sum(item.note_density for item in metrics) / count,
+        mean_velocity_std=sum(item.velocity_std for item in metrics) / count,
+        mean_pitch_range=sum(item.pitch_range for item in metrics) / count,
+        mean_pitch=sum(item.mean_pitch for item in metrics) / count,
+        mean_pedal_event_rate=sum(item.pedal_event_rate for item in metrics) / count,
     )
 
 
@@ -1314,7 +1288,6 @@ def format_metrics_table(
         "Pitch(Rng)",
         "PCEnt",
         "Key(r)",
-        "Poly(m/M)",
         "Ped/s",
         "Flags",
     )
@@ -1334,7 +1307,6 @@ def format_metrics_table(
             _format_pitch_span(item),
             f"{item.pitch_class_entropy:.2f}",
             _format_key(item.estimated_key, item.key_correlation),
-            f"{item.mean_polyphony:.2f}/{item.max_polyphony}",
             f"{item.pedal_event_rate:.2f}",
             _format_flags(item),
         )
@@ -1364,7 +1336,6 @@ def format_metrics_table(
             f"avg({summary.mean_pitch_range:.1f})",
             f"{summary.mean_pitch_class_entropy:.2f}",
             mean_r_str,
-            f"{summary.mean_polyphony:.2f}/{summary.max_polyphony}",
             f"{summary.mean_pedal_event_rate:.2f}",
             flag_summary,
         )
