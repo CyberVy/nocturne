@@ -207,6 +207,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-steps", type=int, default=3000, help="Total optimizer steps.")
     parser.add_argument("--lr", type=float, default=3e-4, help="Peak learning rate.")
     parser.add_argument("--min-lr", type=float, default=3e-5, help="Final cosine decay LR.")
+    parser.add_argument(
+        "--new-token-lr-mult",
+        type=float,
+        default=1.0,
+        help="LR multiplier for newly added embedding rows on warm-start (default: 1.0).",
+    )
     parser.add_argument("--warmup-steps", type=int, default=200, help="Linear warmup steps.")
     parser.add_argument("--weight-decay", type=float, default=0.1, help="AdamW weight decay.")
     parser.add_argument("--grad-clip", type=float, default=1.0, help="Max gradient L2 norm.")
@@ -302,6 +308,7 @@ def main(argv: list[str] | None = None) -> int:
         max_steps=args.max_steps,
         learning_rate=args.lr,
         min_lr=args.min_lr,
+        new_token_lr_mult=args.new_token_lr_mult,
         warmup_steps=args.warmup_steps,
         weight_decay=args.weight_decay,
         grad_clip=args.grad_clip,

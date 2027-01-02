@@ -67,6 +67,8 @@ class TrainConfig:
     max_steps: int = 3000
     learning_rate: float = 3e-4
     min_lr: float = 3e-5
+    new_token_lr_mult: float = 1.0
+    new_token_start_id: int | None = None
     warmup_steps: int = 200
     weight_decay: float = 0.1
     beta1: float = 0.9
@@ -127,6 +129,14 @@ class TrainConfig:
         if self.min_lr < 0.0 or self.min_lr > self.learning_rate:
             raise ValueError(
                 f"min_lr ({self.min_lr}) must be in [0, learning_rate={self.learning_rate}]"
+            )
+        if self.new_token_lr_mult <= 0.0:
+            raise ValueError(
+                f"new_token_lr_mult must be > 0, got {self.new_token_lr_mult}"
+            )
+        if self.new_token_start_id is not None and self.new_token_start_id < 0:
+            raise ValueError(
+                f"new_token_start_id must be >= 0 when set, got {self.new_token_start_id}"
             )
         if self.warmup_steps < 0:
             raise ValueError(f"warmup_steps must be >= 0, got {self.warmup_steps}")
@@ -493,15 +503,14 @@ def _load_warm_start_state_dict(
     *,
     old_vocab_size: int,
     new_vocab_size: int,
-    anchor_token_id: int | None = None,
-    new_row_init_std: float = 0.005,
+    new_row_init_std: float = 0.02,
 ) -> None:
-    """Load FP32-upcast warm-start weights, smoothly extending embeddings if vocab grew.
+    """Load FP32-upcast warm-start weights, independently initializing added vocab rows.
 
     Rows ``0..old_vocab_size - 1`` are copied verbatim. New rows ``old_vocab_size..`` are
-    initialized with low-perturbation Gaussian noise (``std=new_row_init_std``, centered on
-    ``anchor_token_id`` when provided, e.g. ``LENGTH_UNSPEC``) so pretrained attention heads
-    and music-token logits are not disrupted at step 0.
+    sampled independently from ``N(0, new_row_init_std^2)`` (matching scratch embedding init)
+    so added control tokens start nearly orthogonal to each other and to pretrained hidden
+    states rather than clustering on a single existing token.
     """
     fp32_state = _upcast_state_dict_to_fp32(source_state_dict)
     if old_vocab_size == new_vocab_size:
@@ -527,23 +536,7 @@ def _load_warm_start_state_dict(
         device=src_emb.device,
     )
     extended_emb[:old_vocab_size].copy_(src_emb)
-    num_new_rows = new_vocab_size - old_vocab_size
-    if anchor_token_id is not None:
-        if not (0 <= anchor_token_id < old_vocab_size):
-            raise ValueError(
-                f"anchor_token_id ({anchor_token_id}) must be in [0, {old_vocab_size})"
-            )
-        noise = (
-            torch.randn(
-                (num_new_rows, model.config.d_model),
-                dtype=torch.float32,
-                device=src_emb.device,
-            )
-            * new_row_init_std
-        )
-        extended_emb[old_vocab_size:].copy_(src_emb[anchor_token_id].unsqueeze(0) + noise)
-    else:
-        torch.nn.init.normal_(extended_emb[old_vocab_size:], mean=0.0, std=new_row_init_std)
+    torch.nn.init.normal_(extended_emb[old_vocab_size:], mean=0.0, std=new_row_init_std)
 
     merged_state = dict(fp32_state)
     merged_state["token_embedding.weight"] = extended_emb
@@ -901,6 +894,7 @@ def _train_loop(
 
     start_step = 0
     best_val_loss = float("inf")
+    new_token_start_id = train_config.new_token_start_id
     if resume_checkpoint is not None:
         raw_model.load_state_dict(resume_checkpoint["model_state_dict"])
         optimizer.load_state_dict(resume_checkpoint["optimizer_state_dict"])
@@ -908,21 +902,19 @@ def _train_loop(
             scaler.load_state_dict(resume_checkpoint["scaler_state_dict"])
         start_step = int(resume_checkpoint["step"])
         best_val_loss = float(resume_checkpoint.get("best_val_loss", float("inf")))
+        if new_token_start_id is None:
+            saved_start = resume_checkpoint.get("train_config", {}).get("new_token_start_id")
+            if saved_start is not None:
+                new_token_start_id = int(saved_start)
     elif init_checkpoint is not None:
         assert init_old_vocab_size is not None
-        anchor_token_id: int | None = None
-        if init_old_vocab_size < vocab_size:
-            length_unspec_id = train_dataset.tokenizer.length_unspec_id
-            if length_unspec_id is not None and length_unspec_id < init_old_vocab_size:
-                anchor_token_id = length_unspec_id
-            elif train_dataset.tokenizer.style_uncond_id < init_old_vocab_size:
-                anchor_token_id = train_dataset.tokenizer.style_uncond_id
+        if init_old_vocab_size < vocab_size and new_token_start_id is None:
+            new_token_start_id = init_old_vocab_size
         _load_warm_start_state_dict(
             raw_model,
             init_checkpoint["model_state_dict"],
             old_vocab_size=init_old_vocab_size,
             new_vocab_size=vocab_size,
-            anchor_token_id=anchor_token_id,
         )
         if dist_ctx.is_master:
             src_step = init_checkpoint.get("step", "?")
@@ -950,6 +942,15 @@ def _train_loop(
                 f"{vocab_note}{ctx_note}{theta_note}; fresh AdamW, step=0)",
                 flush=True,
             )
+
+    if new_token_start_id != train_config.new_token_start_id:
+        train_config = replace(train_config, new_token_start_id=new_token_start_id)
+
+    scale_new_tokens = (
+        new_token_start_id is not None
+        and train_config.new_token_lr_mult != 1.0
+        and 0 <= new_token_start_id < vocab_size
+    )
 
     model: PianoTransformer | DDP = (
         DDP(
@@ -1025,6 +1026,12 @@ def _train_loop(
             if dist_ctx.enabled
             else f"{batch_base}x{train_config.grad_accum_steps}"
         )
+        new_tok_label = (
+            f" | new_tok_lr_mult={train_config.new_token_lr_mult:g}"
+            f"(rows={new_token_start_id}..{vocab_size - 1})"
+            if scale_new_tokens
+            else ""
+        )
         print(
             f"Data: train={len(train_dataset):,} chunks ({train_dataset.num_sequences} seqs), "
             f"val={len(val_dataset):,} chunks | "
@@ -1033,7 +1040,7 @@ def _train_loop(
             f"time_stretch=+/-{train_config.time_stretch_range:.2f}, "
             f"style_drop={train_config.style_dropout_prob:.2f}"
             f"{len_label}{profile_label}{piece_label} | "
-            f"batch={batch_label} | "
+            f"batch={batch_label}{new_tok_label} | "
             f"steps={start_step}->{train_config.max_steps}",
             flush=True,
         )
@@ -1260,8 +1267,26 @@ def _train_loop(
             else:
                 grad_norm = 0.0
 
+            if scale_new_tokens:
+                assert new_token_start_id is not None
+                prev_new_emb = raw_model.token_embedding.weight.detach()[
+                    new_token_start_id:
+                ].clone()
+
             scaler.step(optimizer)
             scaler.update()
+
+            if scale_new_tokens:
+                assert new_token_start_id is not None
+                # Decoupled AdamW step delta is strictly linear in lr, so scaling the update on
+                # newly added rows is exact for lr_new = new_token_lr_mult * lr without breaking
+                # weight tying, GradScaler skip semantics, or DDP synchronization.
+                with torch.no_grad():
+                    emb_slice = raw_model.token_embedding.weight[new_token_start_id:]
+                    emb_slice.add_(
+                        emb_slice - prev_new_emb,
+                        alpha=train_config.new_token_lr_mult - 1.0,
+                    )
 
             final_step = step
             last_train_loss = accum_loss

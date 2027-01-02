@@ -953,6 +953,8 @@ def _build_remote_pipeline_script(args: argparse.Namespace, remote_dir: str) -> 
             train_args.append("--gradient-checkpointing")
         if args.init_from:
             train_args.extend(["--init-from", args.init_from])
+        if args.new_token_lr_mult != 1.0:
+            train_args.extend(["--new-token-lr-mult", str(args.new_token_lr_mult)])
         if args.extra_train_args:
             train_args.extend(shlex.split(args.extra_train_args))
 
@@ -1322,6 +1324,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_launch.add_argument("--max-steps", type=int, default=15000)
     p_launch.add_argument("--lr", type=float, default=4e-4)
     p_launch.add_argument("--min-lr", type=float, default=3e-5)
+    p_launch.add_argument("--new-token-lr-mult", type=float, default=1.0)
     p_launch.add_argument("--warmup-steps", type=int, default=500)
     p_launch.add_argument("--weight-decay", type=float, default=0.1)
     p_launch.add_argument("--grad-clip", type=float, default=1.0)
