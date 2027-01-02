@@ -1,13 +1,8 @@
-"""Autoregressive MIDI token generation for PianoTransformer (v3 Style + Length + Profile + CFG).
+"""Autoregressive MIDI token generation for PianoTransformer.
 
-Strictly decoupled from audio rendering: this module loads a PianoTransformer
-checkpoint, encodes optional MIDI prompts, runs autoregressive sampling
-(composer/style, optional static length-bucket, and optional musical profile
-prefix conditioning, batched Classifier-Free Guidance, incremental KV caching
-with prefix-preserving sliding-window resets, repetition penalty, sequence-level
-DRY anti-loop penalty, consecutive time-shift capping, temperature, top-k, top-p,
-control-token masking, and EOS / target-duration early stopping), and returns
-token sequences ready for MIDI decoding.
+Strictly decoupled from audio rendering: loads checkpoints, encodes optional MIDI
+prompts, runs conditioned autoregressive sampling with CFG, KV caching, and
+anti-degeneration guards, and returns token sequences ready for MIDI decoding.
 """
 
 from __future__ import annotations
@@ -52,7 +47,7 @@ class StyleSchedule:
 
     Supports 1..K canonical styles blended via ``poe`` (log-probability geometric
     mean) or ``moe`` (probability arithmetic mean), interpolated over real musical
-    seconds using ``cosine`` (default), ``linear``, or ``step`` curves, or driven
+    seconds using ``cosine``, ``linear``, or ``step`` curves, or driven
     by an optional Python callback ``weight_fn(elapsed_sec) -> Mapping[str, float]``.
     """
 
@@ -303,7 +298,7 @@ def parse_style_schedule(
     """Parse ``--style``, ``--style-curve``, and ``--style-blend`` into a ``StyleSchedule``.
 
     Supported ``style`` syntax:
-      - Single style: ``"chopin"`` (unknown names map to ``STYLE_UNCOND`` as before)
+      - Single style: ``"chopin"`` (unknown names map to ``STYLE_UNCOND``)
       - Static multi-style: ``"ravel:0.5,chopin:0.5"`` or ``"ravel,chopin,debussy"``
       - Custom keyframes (real seconds):
         ``"0s=chopin:0.9,debussy:0.1; 90s=chopin:0.1,debussy:0.9; 180s=chopin:0.9,debussy:0.1"``
@@ -846,7 +841,7 @@ def _init_silence_pedal_state(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Scan prompt sequences to initialize acoustic-silence and pedal guard tensors.
 
-    Mirrors ``PianoTokenizer.decode_tokens`` note/duration/pedal semantics and returns
+    Mirrors ``PianoTokenizer.decode_to_midi`` note/duration/pedal semantics and returns
     ``(max_note_end_ms, pending_note_onset_ms, silent_pedals, pedal_on, prev_is_velocity)``.
     """
     device = sequences.device
@@ -1256,15 +1251,11 @@ def generate_tokens(
     """Generate one or more v3 MIDI token sequences autoregressively.
 
     Prefixes every sequence with ``[STYLE, (LENGTH, (PROFILES...,)) BOS, ...]``,
-    supports single-style conditioning, multi-composer static blending (PoE / MoE),
-    time-varying style morphing schedules over real musical seconds, and batched
-    Classifier-Free Guidance (appending an unconditional branch with
-    ``STYLE_UNCOND`` and ``*_UNSPEC`` profile tokens while preserving ``LENGTH_*``),
-    uses incremental KV caching with prefix-preserving sliding-window resets past
-    ``max_seq_len``, applies CTRL repetition penalty, dual-stream DRY anti-loop
-    penalty, and consecutive time-shift capping, masks PAD/BOS/STYLE/LENGTH/PROFILE
-    control tokens mid-stream, and stops early once every sequence emits ``EOS`` or
-    reaches ``target_duration_sec``.
+    supports static or time-varying multi-style schedules and batched Classifier-Free
+    Guidance (unconditional branch replaces style with ``STYLE_UNCOND`` and profiles
+    with ``*_UNSPEC`` while preserving ``LENGTH_*``), maintains prefix-preserving
+    KV-cache sliding windows past ``max_seq_len``, masks control tokens mid-stream,
+    and stops once every sequence emits ``EOS`` or reaches ``target_duration_sec``.
     """
     cfg = config or GenerationConfig()
     active_tokenizer = tokenizer if tokenizer is not None else PianoTokenizer()

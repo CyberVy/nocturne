@@ -82,7 +82,7 @@ def tokenize_maestro(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Tokenize MAESTRO v3.0.0 MIDI files into uint16 v3 numpy shards (vocab_size=262)."
+        description="Tokenize MAESTRO v3.0.0 MIDI files into uint16 v3 numpy shards."
     )
     parser.add_argument(
         "--data-dir",

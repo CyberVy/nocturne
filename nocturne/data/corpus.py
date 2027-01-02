@@ -32,7 +32,7 @@ from nocturne.tokenizer import (
     normalize_composer_name,
 )
 
-# Canonical v3 262-token layout (Top-80 composers + compact bins + static LENGTH_* buckets).
+# Canonical tokenizer configuration for corpus preprocessing.
 CORPUS_TOKENIZER_CONFIG = TokenizerConfig()
 COMPLETE_PIECE_MAX_TOKENS = 12_288
 SHORT_CONTEXT_MAX_TOKENS = 4_096
@@ -138,7 +138,7 @@ _TITLE_STOPWORDS: frozenset[str] = frozenset(
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 _LEADING_MOVEMENT_RE = re.compile(r"^(?:no\.?\s*\d+|\d+)[.\s_-]+")
 
-# Content-defined shingle parameters (40ms onset bins, 25% sampling via CRC32).
+# Content-defined shingle parameters (onset-binned n-grams subsampled via CRC32 bitmask).
 _SHINGLE_ONSET_BIN_MS = 40
 _TIMING_NGRAM = 8
 _PITCH_NGRAM = 16
@@ -150,7 +150,7 @@ _PITCH_MIN_CONTAINMENT = 0.15
 
 
 def create_corpus_tokenizer() -> PianoTokenizer:
-    """Return the canonical v3 262-token PianoTokenizer (LENGTH_* enabled)."""
+    """Return a PianoTokenizer initialized with ``CORPUS_TOKENIZER_CONFIG``."""
     return PianoTokenizer(CORPUS_TOKENIZER_CONFIG)
 
 
@@ -536,7 +536,7 @@ def analyze_tokens_and_fingerprint(
         exact_buf[base + 2] = pitch
     exact_hash = hashlib.sha256(exact_buf).hexdigest()
 
-    # Canonical 40ms onset-binned note stream for chord-roll-tolerant shingles.
+    # Canonical onset-binned note stream for chord-roll-tolerant shingles.
     binned = sorted(
         {((onset_ms - first_onset_ms) // _SHINGLE_ONSET_BIN_MS, pitch) for onset_ms, pitch, _ in notes}
     )
@@ -1325,7 +1325,7 @@ def apply_train_selection_caps(
     Priority order under ``target_train_tokens``:
       1. MAESTRO train (always prioritized first)
       2. ATEPP clean performances
-      3. Aria-MIDI Top-80 named composers
+      3. Aria-MIDI named composers
       4. Aria-MIDI STYLE_UNCOND (deterministically shuffled by ``seed``)
     """
     drops: Counter[str] = Counter()

@@ -42,7 +42,7 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Ingest, quality-filter, deduplicate against MAESTRO val/test, and tokenize "
             "MAESTRO + ATEPP + Aria-MIDI into v3 uint16 shards "
-            "(262-token Top-80 composer + LENGTH_* layout)."
+            "(v3 composer + LENGTH_* layout)."
         )
     )
     parser.add_argument(
@@ -165,7 +165,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--filter-maestro-train",
         action="store_true",
-        help="Also apply quality filtering to MAESTRO train split (default: keep all 962 intact).",
+        help=(
+            "Also apply quality filtering to MAESTRO train split "
+            "(default: keep MAESTRO train intact)."
+        ),
     )
 
     # Leak-free deduplication options.
@@ -415,7 +418,6 @@ def prepare_corpus(args: argparse.Namespace) -> dict[str, Any]:
 
     check_canonical_title = not args.no_canonical_title_dedup
 
-    # 3. Optional ATEPP ingestion.
     if args.atepp_dir is not None:
         t0 = time.perf_counter()
         max_per_comp = (
@@ -460,7 +462,6 @@ def prepare_corpus(args: argparse.Namespace) -> dict[str, Any]:
             flush=True,
         )
 
-    # 4. Optional Aria-MIDI ingestion.
     if args.aria_dir is not None:
         t0 = time.perf_counter()
         allowed_genres = None if args.aria_allow_non_classical else ("classical", "")
@@ -503,7 +504,6 @@ def prepare_corpus(args: argparse.Namespace) -> dict[str, Any]:
             flush=True,
         )
 
-    # 5. Optional post-filter capping (--max-aria-uncond / --target-train-tokens).
     train_pieces, cap_drops = apply_train_selection_caps(
         train_pieces,
         max_aria_uncond=args.max_aria_uncond,
@@ -517,7 +517,6 @@ def prepare_corpus(args: argparse.Namespace) -> dict[str, Any]:
             src = reason.split(":", 1)[1]
             drop_reasons_by_source.setdefault(src, Counter())[reason] += count
 
-    # 6. Write merged train shard and top-level metadata.json.
     split_reports["train"] = summarize_tokenized_split(
         "train",
         train_pieces,

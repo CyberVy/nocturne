@@ -479,7 +479,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--hf-subpath",
         default="",
-        help="Subdirectory inside --hf-repo (e.g., large-s1-ctx2048).",
+        help="Subdirectory inside --hf-repo (e.g., nocturne-ctx16384).",
     )
     return parser
 

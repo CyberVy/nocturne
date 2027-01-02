@@ -1337,7 +1337,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_launch.add_argument(
         "--use-profile-tokens",
         action="store_true",
-        help="Enable 6-group static musical profile prefix tokens (288-token v3 layout).",
+        help="Enable static musical profile prefix tokens.",
     )
     p_launch.add_argument("--profile-dropout-prob", type=float, default=0.25)
     p_launch.add_argument("--all-profile-dropout-prob", type=float, default=0.10)

@@ -69,8 +69,8 @@ DEFAULT_TIMELINE_SEGMENT_SEC = 30.0
 DEFAULT_ONSET_CLUSTER_SEC = 0.040
 ONSET_CLUSTER_EPS_SEC = 1e-9
 
-# Macro 3-segment energy arc constants calibrated on 26,243 complete v3 corpus pieces
-# (<= 16384 tokens, >= 60s): E = 0.5 * z(Vel) + 0.5 * z(log1p(Dens)).
+# Corpus-calibrated macro 3-segment energy arc constants:
+# E = 0.5 * z(Vel) + 0.5 * z(log1p(Dens)).
 ENERGY_ARC_NAMES: tuple[str, ...] = ("STEADY", "ARCH", "VALLEY", "RISE", "FADE")
 ARC_MIN_NOTES = 30
 ARC_MIN_SPAN_SEC = 30.0
@@ -81,7 +81,7 @@ ARC_LOG_DENS_STD = 0.443
 ARC_STEADY_THRESHOLD = 0.216
 ARC_MARGIN_THRESHOLD = 0.075
 
-# Corpus-calibrated musical profile bucket thresholds (31,688-piece v3 corpus tertiles).
+# Corpus-calibrated tertile thresholds for musical profile buckets.
 PACE_TERTILE_CUTS: tuple[float, float] = (3.39, 5.15)
 TEXTURE_TERTILE_CUTS: tuple[float, float] = (1.60, 1.94)
 VOICING_TERTILE_CUTS: tuple[float, float] = (7.84, 11.53)
@@ -108,8 +108,8 @@ def _build_ks_matrix() -> np.ndarray:
 
 _KS_NORM_MATRIX: np.ndarray = _build_ks_matrix()
 
-# Default thresholds for degenerate generation failure flags (calibrated on the
-# 31,688-piece v3 human piano corpus to keep real-music false positives ~1-2%).
+# Default thresholds for degenerate generation failure flags (calibrated on human
+# piano repertoire for low false-positive rates).
 DEFAULT_SILENCE_LOOP_MAX_GAP_SEC = 8.0
 DEFAULT_SILENCE_LOOP_RATIO = 0.5
 DEFAULT_REPEATED_NGRAM_SIZE = 4
@@ -191,10 +191,10 @@ class MidiMetrics:
       not trigger ``silence_loop_flag``.
     - ``onset_rate``, ``mean_chord_size``, ``multi_onset_ratio``,
       ``top_voice_vel_lead``, and ``top_voice_repeat_ratio`` group note-on
-      events within ``DEFAULT_ONSET_CLUSTER_SEC`` (40 ms) into rhythmic onset
-      clusters. ``top_voice_vel_lead`` is gated by
-      ``multi_onset_ratio >= VOICING_MIN_MULTI_ONSET_RATIO`` (0.20) to avoid
-      noisy outliers on mostly monophonic passages.
+      events within ``DEFAULT_ONSET_CLUSTER_SEC`` into rhythmic onset clusters.
+      ``top_voice_vel_lead`` is gated by
+      ``multi_onset_ratio >= VOICING_MIN_MULTI_ONSET_RATIO`` to avoid noisy
+      outliers on mostly monophonic passages.
     - ``energy_arc`` and ``energy_segments`` classify 3-segment (open/mid/end)
       standardized composite energy ``0.5 * z(Vel) + 0.5 * z(log1p(Dens))``
       into ``STEADY | ARCH | VALLEY | RISE | FADE``.
@@ -206,7 +206,7 @@ class MidiMetrics:
     # --- Layer 1: Model / Control Features (musical profile axes + gate) ---
     onset_rate: float = 0.0
     mean_chord_size: float = 0.0
-    multi_onset_ratio: float = 0.0  # validity gate (>= 0.20) for top_voice_vel_lead
+    multi_onset_ratio: float = 0.0  # validity gate (>= VOICING_MIN_MULTI_ONSET_RATIO)
     top_voice_vel_lead: float | None = None
     mean_velocity: float = 0.0
     pitch_class_entropy: float = 0.0
@@ -223,7 +223,7 @@ class MidiMetrics:
     # --- Layer 3: Human Diagnostics (derived / collinear / musicological) ---
     note_count: int = 0
     duration_sec: float = 0.0
-    onset_count: int = 0  # derived: onset_rate * duration_sec (~0.96 corr w/ note_count)
+    onset_count: int = 0  # derived: onset_rate * duration_sec
     note_density: float = 0.0  # derived: onset_rate * mean_chord_size
     velocity_std: float = 0.0
     min_pitch: int | None = None
@@ -579,7 +579,7 @@ def _classify_profile_labels(
     energy_arc: str | None,
     is_complete_piece: bool,
 ) -> dict[str, str | None]:
-    """Map objective physical metrics onto the 6 canonical musical profile buckets."""
+    """Map objective physical metrics onto the canonical musical profile buckets."""
     if note_count == 0:
         return {
             "pace": None,
@@ -646,7 +646,7 @@ def classify_midi_profile_labels(
     *,
     is_complete_piece: bool = True,
 ) -> dict[str, str | None]:
-    """Classify a ``MidiMetrics`` summary into the 6 canonical musical profile buckets."""
+    """Classify a ``MidiMetrics`` summary into the canonical musical profile buckets."""
     return _classify_profile_labels(
         note_count=metrics.note_count,
         duration_sec=metrics.duration_sec,
@@ -690,10 +690,8 @@ def extract_profile_labels_from_tokens(
     """Extract canonical musical profile buckets directly from a v3 token sequence.
 
     Mirrors ``classify_midi_profile_labels(analyze_midi(tokenizer.decode_to_midi(token_ids)))``
-    without constructing a ``mido.MidiFile`` so online dataset labeling stays fast (<2 ms per
-    4096-token window). Returns a dict keyed by lowercase profile group name
-    (``"pace"``, ``"texture"``, ``"voicing"``, ``"dynamics"``, ``"harmony"``, ``"energy"``)
-    mapping to canonical token names (e.g. ``"PACE_MODERATE"``) or ``None`` for UNSPEC.
+    without constructing a ``mido.MidiFile``. Returns a dict keyed by lowercase group name
+    in ``PROFILE_GROUP_ORDER`` mapping to canonical token names or ``None`` for UNSPEC.
     """
     arr = np.asarray(token_ids, dtype=np.int64)
     if arr.ndim != 1:

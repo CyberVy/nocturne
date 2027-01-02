@@ -207,7 +207,7 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help=(
             "Optional musical pace profile conditioning (unspec, slow, moderate, fast). "
-            "Requires a 288-vocab checkpoint trained with profile tokens."
+            "Requires a checkpoint trained with profile tokens."
         ),
     )
     parser.add_argument(
@@ -216,7 +216,7 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help=(
             "Optional musical texture profile conditioning (unspec, linear, balanced, "
-            "chordal). Requires a 288-vocab checkpoint trained with profile tokens."
+            "chordal). Requires a checkpoint trained with profile tokens."
         ),
     )
     parser.add_argument(
@@ -225,7 +225,7 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help=(
             "Optional musical voicing profile conditioning (unspec, blended, balanced, "
-            "cantabile). Requires a 288-vocab checkpoint trained with profile tokens."
+            "cantabile). Requires a checkpoint trained with profile tokens."
         ),
     )
     parser.add_argument(
@@ -234,7 +234,7 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help=(
             "Optional musical dynamics profile conditioning (unspec, soft, moderate, "
-            "bold). Requires a 288-vocab checkpoint trained with profile tokens."
+            "bold). Requires a checkpoint trained with profile tokens."
         ),
     )
     parser.add_argument(
@@ -243,7 +243,7 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help=(
             "Optional musical harmony profile conditioning (unspec, diatonic, colorful, "
-            "chromatic). Requires a 288-vocab checkpoint trained with profile tokens."
+            "chromatic). Requires a checkpoint trained with profile tokens."
         ),
     )
     parser.add_argument(
@@ -252,7 +252,7 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help=(
             "Optional musical energy-arc profile conditioning (unspec, steady, arch, "
-            "valley, rise, fade). Requires a 288-vocab checkpoint trained with profile tokens."
+            "valley, rise, fade). Requires a checkpoint trained with profile tokens."
         ),
     )
     parser.add_argument(

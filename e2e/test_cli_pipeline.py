@@ -1,9 +1,8 @@
-"""Black-box E2E CLI pipeline tests for Nocturne v3 (vocab_size=262 / 288):
-tokenize -> train (257 --no-length-tokens) -> auto-resume -> export -> warm-start
-(257 -> 262 with LENGTH_* & balanced composer sampling; 262 -> 288 with 6-group musical
-profile tokens) -> generate (80-composer transliterations, batched KV-cache/CFG/DRY/
-prompt-midi/target-duration/profile conditioning) -> evaluate, plus multi-corpus
-preparation (MAESTRO + ATEPP + Aria) and progressive RoPE context extension.
+"""Black-box E2E CLI pipeline tests for Nocturne v3:
+tokenization, training/auto-resume/export, warm-start vocab & progressive RoPE context
+extension, conditioned generation (composer transliteration, style blending/morphing,
+CFG, KV-cache parity, DRY, silence/pedal guards, prompt-MIDI, profile conditioning),
+evaluation, and multi-corpus preparation (MAESTRO + ATEPP + Aria).
 """
 
 from __future__ import annotations
@@ -148,8 +147,8 @@ def test_v3_cli_pipeline_tokenize_train_resume_export_generate_evaluate(
     token_dir = tmp_path / "tokens_v3"
     ckpt_dir = tmp_path / "checkpoints_v3_257"
 
-    # 1) Tokenize MAESTRO splits into v3 shards (vocab_size=262, Top-80 + transliteration +
-    #    unmapped -> STYLE_UNCOND).
+    # 1) Tokenize MAESTRO splits into v3 shards with composer transliteration and
+    #    STYLE_UNCOND fallback.
     _run_cli(
         "scripts/tokenize_maestro.py",
         "--data-dir",
@@ -179,8 +178,8 @@ def test_v3_cli_pipeline_tokenize_train_resume_export_generate_evaluate(
     }
     assert meta["splits"]["test"]["style_counts"] == {"COMPOSER_RAVEL": 1}
 
-    # 2) Train 257-vocab v3 model (--no-length-tokens) with --random-crop, --time-stretch-range,
-    #    --style-dropout-prob, --composer-sampling balanced, and --gradient-checkpointing on CPU.
+    # 2) Train base model without LENGTH_* tokens (augmentations, balanced composer sampling,
+    #    gradient checkpointing).
     common_train_args = [
         "--token-dir",
         str(token_dir),
@@ -259,8 +258,7 @@ def test_v3_cli_pipeline_tokenize_train_resume_export_generate_evaluate(
     )
     assert "final_step=4" in resume_proc.stdout
 
-    # 4) Standalone compact FP16 weight export CLI + warm-start vocab expansion 257 -> 262
-    #    (default v3 LENGTH_* enabled + balanced composer sampling).
+    # 4) Export compact FP16 weights and warm-start with LENGTH_* vocab expansion.
     exported_ckpt = tmp_path / "exported_257_fp16.pt"
     _run_cli(
         "scripts/export_weights.py",
@@ -354,8 +352,8 @@ def test_v3_cli_pipeline_tokenize_train_resume_export_generate_evaluate(
     )
     assert conflict_proc.returncode != 0
 
-    # 5) Unconditional multi-sample generation on 262-vocab checkpoint with KV cache,
-    #    sliding-window reset (max_new_tokens=40 > context_length=32), and sampling guards.
+    # 5) Unconditional multi-sample generation with KV cache, sliding-window reset
+    #    (> context_length), and sampling guards.
     gen_dir = tmp_path / "v3_out"
     gen_proc = _run_cli(
         "scripts/generate.py",
@@ -393,8 +391,8 @@ def test_v3_cli_pipeline_tokenize_train_resume_export_generate_evaluate(
     for idx in range(2):
         _assert_valid_midi(gen_dir / f"sample_{idx:03d}.mid")
 
-    # 6) Top-80 composer --style transliterations (Tschaikowsky, Skryabin, Saint-Saëns) +
-    #    unknown -> STYLE_UNCOND, --length, --target-duration-sec, and CFG past max_seq_len.
+    # 6) Composer --style transliterations, unknown -> STYLE_UNCOND fallback, --length,
+    #    and CFG past max_seq_len.
     tchaik_out = gen_dir / "tchaikovsky_cfg.mid"
     tchaik_proc = _run_cli(
         "scripts/generate.py",
@@ -458,8 +456,8 @@ def test_v3_cli_pipeline_tokenize_train_resume_export_generate_evaluate(
         assert "length=LENGTH_MEDIUM" in style_proc.stdout
         _assert_valid_midi(style_out)
 
-    # 7) Prompt-MIDI continuation with style + --length + CFG, plus generation from
-    #    257-vocab (--no-length-tokens) checkpoint (and clean rejection of --length on 257).
+    # 7) Prompt-MIDI continuation with style + --length + CFG, plus --no-length-tokens
+    #    checkpoint compatibility and --length rejection.
     motif_path = tmp_path / "motif.mid"
     _write_piano_midi(motif_path, (60, 64, 67, 72))
     cont_out = tmp_path / "continuation_saint_saens.mid"
@@ -640,9 +638,9 @@ def test_v3_cli_pipeline_tokenize_train_resume_export_generate_evaluate(
 
 
 def test_long_context_rope_extension_and_sampling_guards_e2e(tmp_path: Path) -> None:
-    """Black-box CLI test: 257-vocab base -> Stage 1 (262 LENGTH_*, ctx 32->64, theta=50k)
-    -> Stage 2 (ctx 64->128, theta=300k, balanced sampling) -> constant/decaying CFG +
-    dual-stream DRY KV-cache parity + eval_suite.py forwarding.
+    """Black-box CLI test: warm-start LENGTH_* vocab expansion + progressive RoPE context
+    extension, constant/decaying CFG + dual-stream DRY KV-cache parity, and eval_suite.py
+    flag forwarding.
     """
     maestro_root = _create_mini_maestro(tmp_path / "maestro")
     token_dir = tmp_path / "tokens_v3"
@@ -654,7 +652,7 @@ def test_long_context_rope_extension_and_sampling_guards_e2e(tmp_path: Path) -> 
         str(token_dir),
     )
 
-    # 1) Train a compact 257-vocab base checkpoint (--no-length-tokens) at ctx=32.
+    # 1) Train a compact base checkpoint without LENGTH_* tokens.
     base_dir = tmp_path / "ckpt_base_257"
     _run_cli(
         "scripts/train.py",
@@ -703,14 +701,14 @@ def test_long_context_rope_extension_and_sampling_guards_e2e(tmp_path: Path) -> 
     assert base_payload["model_config"]["max_seq_len"] == 32
     assert base_payload["tokenizer_config"]["include_length_tokens"] is False
 
-    # 2) Stage 1: warm-start 257 -> 262 (default LENGTH_*), extend ctx 32 -> 64, theta 10k -> 50k.
-    stage1_dir = tmp_path / "ckpt_stage1_len"
-    stage1_proc = _run_cli(
+    # 2) Warm-start with LENGTH_* vocab expansion and first progressive RoPE context extension.
+    ctx64_dir = tmp_path / "ckpt_ctx64_len"
+    ctx64_proc = _run_cli(
         "scripts/train.py",
         "--token-dir",
         str(token_dir),
         "--output-dir",
-        str(stage1_dir),
+        str(ctx64_dir),
         "--init-from",
         str(base_inf),
         "--context-length",
@@ -751,29 +749,29 @@ def test_long_context_rope_extension_and_sampling_guards_e2e(tmp_path: Path) -> 
         "--device",
         "cpu",
     )
-    assert "vocab_ext=257->262" in stage1_proc.stdout
-    assert "max_seq_len=32->64" in stage1_proc.stdout
-    assert "rope_theta=10000->50000" in stage1_proc.stdout
-    assert "sampling=balanced" in stage1_proc.stdout
-    assert "composer_sampling=balanced(max_uncond=0.25)" in stage1_proc.stdout
-    stage1_inf = stage1_dir / "best_inference.pt"
-    assert stage1_inf.is_file()
-    s1_payload = torch.load(stage1_inf, map_location="cpu", weights_only=False)
-    assert s1_payload["model_config"]["vocab_size"] == 262
-    assert s1_payload["model_config"]["max_seq_len"] == 64
-    assert s1_payload["model_config"]["rope_theta"] == 50000.0
-    assert s1_payload["tokenizer_config"]["include_length_tokens"] is True
+    assert "vocab_ext=257->262" in ctx64_proc.stdout
+    assert "max_seq_len=32->64" in ctx64_proc.stdout
+    assert "rope_theta=10000->50000" in ctx64_proc.stdout
+    assert "sampling=balanced" in ctx64_proc.stdout
+    assert "composer_sampling=balanced(max_uncond=0.25)" in ctx64_proc.stdout
+    ctx64_inf = ctx64_dir / "best_inference.pt"
+    assert ctx64_inf.is_file()
+    ctx64_payload = torch.load(ctx64_inf, map_location="cpu", weights_only=False)
+    assert ctx64_payload["model_config"]["vocab_size"] == 262
+    assert ctx64_payload["model_config"]["max_seq_len"] == 64
+    assert ctx64_payload["model_config"]["rope_theta"] == 50000.0
+    assert ctx64_payload["tokenizer_config"]["include_length_tokens"] is True
 
-    # 3) Stage 2: continue extending ctx 64 -> 128, theta 50k -> 300k from Stage 1.
-    stage2_dir = tmp_path / "ckpt_stage2_len"
-    stage2_proc = _run_cli(
+    # 3) Continue progressive RoPE context extension from the expanded checkpoint.
+    ctx128_dir = tmp_path / "ckpt_ctx128_len"
+    ctx128_proc = _run_cli(
         "scripts/train.py",
         "--token-dir",
         str(token_dir),
         "--output-dir",
-        str(stage2_dir),
+        str(ctx128_dir),
         "--init-from",
-        str(stage1_inf),
+        str(ctx64_inf),
         "--context-length",
         "128",
         "--rope-theta",
@@ -806,14 +804,14 @@ def test_long_context_rope_extension_and_sampling_guards_e2e(tmp_path: Path) -> 
         "--device",
         "cpu",
     )
-    assert "max_seq_len=64->128" in stage2_proc.stdout
-    assert "rope_theta=50000->300000" in stage2_proc.stdout
-    stage2_inf = stage2_dir / "best_inference.pt"
-    assert stage2_inf.is_file()
-    s2_payload = torch.load(stage2_inf, map_location="cpu", weights_only=False)
-    assert s2_payload["model_config"]["vocab_size"] == 262
-    assert s2_payload["model_config"]["max_seq_len"] == 128
-    assert s2_payload["model_config"]["rope_theta"] == 300000.0
+    assert "max_seq_len=64->128" in ctx128_proc.stdout
+    assert "rope_theta=50000->300000" in ctx128_proc.stdout
+    ctx128_inf = ctx128_dir / "best_inference.pt"
+    assert ctx128_inf.is_file()
+    ctx128_payload = torch.load(ctx128_inf, map_location="cpu", weights_only=False)
+    assert ctx128_payload["model_config"]["vocab_size"] == 262
+    assert ctx128_payload["model_config"]["max_seq_len"] == 128
+    assert ctx128_payload["model_config"]["rope_theta"] == 300000.0
 
     # 4) Single-window KV-cached vs uncached greedy parity with static LENGTH_MEDIUM + constant CFG.
     cached_mid = tmp_path / "len_cached.mid"
@@ -822,7 +820,7 @@ def test_long_context_rope_extension_and_sampling_guards_e2e(tmp_path: Path) -> 
         gen_proc = _run_cli(
             "scripts/generate.py",
             "--checkpoint",
-            str(stage2_inf),
+            str(ctx128_inf),
             "--output",
             str(out_path),
             "--style",
@@ -851,7 +849,7 @@ def test_long_context_rope_extension_and_sampling_guards_e2e(tmp_path: Path) -> 
         pcfg_proc = _run_cli(
             "scripts/generate.py",
             "--checkpoint",
-            str(stage2_inf),
+            str(ctx128_inf),
             "--output",
             str(out_path),
             "--style",
@@ -886,7 +884,7 @@ def test_long_context_rope_extension_and_sampling_guards_e2e(tmp_path: Path) -> 
         dry_proc = _run_cli(
             "scripts/generate.py",
             "--checkpoint",
-            str(stage2_inf),
+            str(ctx128_inf),
             "--output",
             str(out_path),
             "--style",
@@ -938,7 +936,7 @@ def test_long_context_rope_extension_and_sampling_guards_e2e(tmp_path: Path) -> 
     _run_cli(
         "scripts/eval_suite.py",
         "--checkpoint",
-        str(stage2_inf),
+        str(ctx128_inf),
         "--output-dir",
         str(suite_out_dir),
         "--spec-json",
@@ -968,7 +966,7 @@ def test_long_context_rope_extension_and_sampling_guards_e2e(tmp_path: Path) -> 
 
 def test_dry_anti_loop_breaks_pitch_jitter_loop_cli(tmp_path: Path) -> None:
     """Black-box CLI test proving dual-stream DRY breaks pitch loops with velocity/duration/
-    timing jitter on v3 (vocab_size=262), while never penalizing EOS.
+    timing jitter on v3, while never penalizing EOS.
     """
     from nocturne.model import ModelConfig, PianoTransformer
     from nocturne.tokenizer import PianoTokenizer, TokenizerConfig
@@ -1171,15 +1169,15 @@ def _random_piano_pitches(
 
 def test_multi_corpus_prepare_dedup_filter_and_progressive_train_e2e(tmp_path: Path) -> None:
     """Black-box CLI test for scripts/prepare_corpus.py + progressive-context train/generate:
-    - Synthetic MAESTRO + ATEPP + Aria-MIDI ingestion (v3 vocab_size=262, zero-padded Aria stems,
-      Top-80 composer transliteration, unmapped -> STYLE_UNCOND, --max-aria-uncond cap, ATEPP
+    - Synthetic MAESTRO + ATEPP + Aria-MIDI ingestion (zero-padded Aria stems, composer
+      transliteration, unmapped -> STYLE_UNCOND, --max-aria-uncond cap, ATEPP
       quality/missing-file/per-composition cap, Aria genre/score filter)
     - Default quality filters (short notes, short duration, few pitches, silence gap, corrupt MIDI)
-    - Leak-free MAESTRO val/test dedup (all 5 paths: exact+offset, near timing, near score,
-      canonical title, train duplicate, while preserving sibling opus works and untouched val/test)
+    - Leak-free MAESTRO val/test dedup (exact+offset, near timing, near score, canonical title,
+      train duplicate, while preserving sibling opus works and untouched val/test)
     - corpus_report.json conservation and named_composer_share / uncond_style_share accounting
-    - Progressive-context Stage 1 -> Stage 2 training (vocab_size=262, RoPE scaling, balanced
-      piece & composer sampling) and conditioned generation.
+    - Progressive RoPE context extension (balanced piece & composer sampling) and conditioned
+      generation.
     """
     # 1) Build synthetic MAESTRO v3.0.0 directory (2 train, 2 validation, 1 test).
     maestro_root = tmp_path / "maestro"
@@ -1583,7 +1581,7 @@ def test_multi_corpus_prepare_dedup_filter_and_progressive_train_e2e(tmp_path: P
     )
     assert "Multi-Corpus Summary" in prep_proc.stdout
 
-    # Verify standard v3 uint16 shard layout and 262-token Top-80 + LENGTH_* tokenizer metadata.
+    # Verify standard uint16 shard layout and default v3 tokenizer metadata.
     for split in ("train", "validation", "test"):
         assert (token_dir / f"{split}.tokens.npy").is_file()
         assert (token_dir / f"{split}.offsets.npy").is_file()
@@ -1661,16 +1659,15 @@ def test_multi_corpus_prepare_dedup_filter_and_progressive_train_e2e(tmp_path: P
     assert dedup["train_duplicate_drops"] == 1
     assert len(dedup["sample_matches"]) == 4
 
-    # 5) Progressive-context training compatibility on tokens_multi shards:
-    #    Stage 1 (ctx=64, theta=50k, vocab=262 LENGTH_*, balanced piece & composer sampling)
-    #    -> Stage 2 (ctx=128, theta=300k RoPE extension) -> conditioned generation.
-    stage1_dir = tmp_path / "ckpt_multi_stage1"
-    stage1_proc = _run_cli(
+    # 5) Progressive RoPE context extension on multi-corpus shards (balanced piece & composer
+    #    sampling) -> conditioned generation.
+    ctx64_dir = tmp_path / "ckpt_multi_ctx64"
+    ctx64_proc = _run_cli(
         "scripts/train.py",
         "--token-dir",
         str(token_dir),
         "--output-dir",
-        str(stage1_dir),
+        str(ctx64_dir),
         "--preset",
         "small",
         "--d-model",
@@ -1721,26 +1718,26 @@ def test_multi_corpus_prepare_dedup_filter_and_progressive_train_e2e(tmp_path: P
         "--device",
         "cpu",
     )
-    assert "sampling=balanced" in stage1_proc.stdout
-    assert "composer_sampling=balanced(max_uncond=0.25)" in stage1_proc.stdout
-    assert "final_step=2" in stage1_proc.stdout
-    stage1_inf = stage1_dir / "best_inference.pt"
-    assert stage1_inf.is_file()
-    s1_payload = torch.load(stage1_inf, map_location="cpu", weights_only=False)
-    assert s1_payload["model_config"]["vocab_size"] == 262
-    assert s1_payload["model_config"]["max_seq_len"] == 64
-    assert s1_payload["model_config"]["rope_theta"] == 50000.0
-    assert s1_payload["tokenizer_config"]["include_length_tokens"] is True
+    assert "sampling=balanced" in ctx64_proc.stdout
+    assert "composer_sampling=balanced(max_uncond=0.25)" in ctx64_proc.stdout
+    assert "final_step=2" in ctx64_proc.stdout
+    ctx64_inf = ctx64_dir / "best_inference.pt"
+    assert ctx64_inf.is_file()
+    ctx64_payload = torch.load(ctx64_inf, map_location="cpu", weights_only=False)
+    assert ctx64_payload["model_config"]["vocab_size"] == 262
+    assert ctx64_payload["model_config"]["max_seq_len"] == 64
+    assert ctx64_payload["model_config"]["rope_theta"] == 50000.0
+    assert ctx64_payload["tokenizer_config"]["include_length_tokens"] is True
 
-    stage2_dir = tmp_path / "ckpt_multi_stage2"
-    stage2_proc = _run_cli(
+    ctx128_dir = tmp_path / "ckpt_multi_ctx128"
+    ctx128_proc = _run_cli(
         "scripts/train.py",
         "--token-dir",
         str(token_dir),
         "--output-dir",
-        str(stage2_dir),
+        str(ctx128_dir),
         "--init-from",
-        str(stage1_inf),
+        str(ctx64_inf),
         "--context-length",
         "128",
         "--rope-theta",
@@ -1779,24 +1776,23 @@ def test_multi_corpus_prepare_dedup_filter_and_progressive_train_e2e(tmp_path: P
         "--device",
         "cpu",
     )
-    assert "max_seq_len=64->128" in stage2_proc.stdout
-    assert "rope_theta=50000->300000" in stage2_proc.stdout
-    assert "sampling=balanced" in stage2_proc.stdout
-    assert "composer_sampling=balanced(max_uncond=0.25)" in stage2_proc.stdout
-    assert "final_step=2" in stage2_proc.stdout
-    stage2_inf = stage2_dir / "best_inference.pt"
-    assert stage2_inf.is_file()
-    s2_payload = torch.load(stage2_inf, map_location="cpu", weights_only=False)
-    assert s2_payload["model_config"]["vocab_size"] == 262
-    assert s2_payload["model_config"]["max_seq_len"] == 128
-    assert s2_payload["model_config"]["rope_theta"] == 300000.0
+    assert "max_seq_len=64->128" in ctx128_proc.stdout
+    assert "rope_theta=50000->300000" in ctx128_proc.stdout
+    assert "sampling=balanced" in ctx128_proc.stdout
+    assert "composer_sampling=balanced(max_uncond=0.25)" in ctx128_proc.stdout
+    assert "final_step=2" in ctx128_proc.stdout
+    ctx128_inf = ctx128_dir / "best_inference.pt"
+    assert ctx128_inf.is_file()
+    ctx128_payload = torch.load(ctx128_inf, map_location="cpu", weights_only=False)
+    assert ctx128_payload["model_config"]["vocab_size"] == 262
+    assert ctx128_payload["model_config"]["max_seq_len"] == 128
+    assert ctx128_payload["model_config"]["rope_theta"] == 300000.0
 
-    # Verify generation works cleanly from the multi-corpus progressive-context checkpoint.
     gen_mid = tmp_path / "multi_corpus_rachmaninoff.mid"
     gen_proc = _run_cli(
         "scripts/generate.py",
         "--checkpoint",
-        str(stage2_inf),
+        str(ctx128_inf),
         "--output",
         str(gen_mid),
         "--style",
@@ -2255,13 +2251,13 @@ def test_silence_and_pedal_guards_cli(tmp_path: Path) -> None:
 
 
 def test_profile_tokens_warm_start_generate_evaluate_e2e(tmp_path: Path) -> None:
-    """Black-box CPU E2E test for musical profile tokens (vocab_size 262 -> 288):
-    - On-disk v3 uint16 shards stay 262-vocab (include_profile_tokens=False)
-    - 262-vocab base train -> 262 -> 288 --init-from warm-start (--use-profile-tokens)
-    - 288-vocab --auto-resume
-    - Profile-conditioned scripts/generate.py (default UNSPEC, all 6 explicit flags + CFG +
+    """Black-box CPU E2E test for musical profile tokens:
+    - On-disk v3 uint16 shards remain unexpanded (include_profile_tokens=False)
+    - Base train -> --init-from warm-start vocab expansion (--use-profile-tokens)
+    - Profile-enabled --auto-resume
+    - Profile-conditioned scripts/generate.py (default UNSPEC, explicit profile flags + CFG +
       sliding window + KV-cache parity, --style uncond + profile CFG decay, prompt-MIDI
-      continuation, and negative guard on 262-vocab checkpoint)
+      continuation, and negative guard on non-profile checkpoint)
     - scripts/evaluate_midi.py on generated batch + scripts/remote_run.py launch --dry-run.
     """
     maestro_root = _create_mini_maestro(tmp_path / "maestro")
@@ -2278,7 +2274,7 @@ def test_profile_tokens_warm_start_generate_evaluate_e2e(tmp_path: Path) -> None
     assert meta["tokenizer_config"]["include_length_tokens"] is True
     assert meta["tokenizer_config"]["include_profile_tokens"] is False
 
-    # 1) Train a compact 262-vocab base checkpoint on CPU.
+    # 1) Train a compact base checkpoint on CPU.
     base_dir = tmp_path / "ckpt_base_262"
     base_proc = _run_cli(
         "scripts/train.py",
@@ -2350,7 +2346,7 @@ def test_profile_tokens_warm_start_generate_evaluate_e2e(tmp_path: Path) -> None
     )
     assert bad_train_proc.returncode != 0
 
-    # 2) Warm-start 262 -> 288 with online post-augmentation profile labeling.
+    # 2) Warm-start with profile-token vocab expansion and online post-augmentation labeling.
     profile_dir = tmp_path / "ckpt_profile_288"
     profile_train_common = [
         "--token-dir",
@@ -2420,7 +2416,7 @@ def test_profile_tokens_warm_start_generate_evaluate_e2e(tmp_path: Path) -> None
     assert warm_payload["tokenizer_config"]["include_length_tokens"] is True
     assert warm_payload["tokenizer_config"]["include_profile_tokens"] is True
 
-    # 3) Auto-resume the 288-vocab run from latest.pt (step 2 -> 4).
+    # 3) Auto-resume the profile-enabled run from latest.pt.
     resume_proc = _run_cli(
         "scripts/train.py",
         *profile_train_common,
@@ -2438,7 +2434,7 @@ def test_profile_tokens_warm_start_generate_evaluate_e2e(tmp_path: Path) -> None
     assert resumed_payload["model_config"]["vocab_size"] == 288
     assert resumed_payload["tokenizer_config"]["include_profile_tokens"] is True
 
-    # 4) Profile-conditioned CLI generation on the 288-vocab checkpoint.
+    # 4) Profile-conditioned CLI generation on the profile-enabled checkpoint.
     gen_dir = tmp_path / "gen_288"
     gen_dir.mkdir(parents=True)
 
@@ -2467,7 +2463,7 @@ def test_profile_tokens_warm_start_generate_evaluate_e2e(tmp_path: Path) -> None
     assert "profile=unspec" in unspec_proc.stdout
     _assert_valid_midi(unspec_mid)
 
-    # 4b) All 6 explicit profile flags + CFG + sliding window (40 > ctx=32) +
+    # 4b) Explicit profile flags + CFG + sliding window (> context_length) +
     #     greedy KV-cache vs --no-cache byte parity.
     explicit_cached = gen_dir / "explicit_all6_cfg.mid"
     explicit_uncached = tmp_path / "explicit_all6_cfg_uncached.mid"
@@ -2565,7 +2561,7 @@ def test_profile_tokens_warm_start_generate_evaluate_e2e(tmp_path: Path) -> None
     assert uncond_prof_cached.read_bytes() == uncond_prof_uncached.read_bytes()
     _assert_valid_midi(uncond_prof_cached)
 
-    # 4d) Prompt-MIDI continuation on 288-vocab checkpoint with profile flags + CFG.
+    # 4d) Prompt-MIDI continuation on profile-enabled checkpoint with profile flags + CFG.
     motif_path = tmp_path / "motif_288.mid"
     _write_piano_midi(motif_path, (60, 64, 67, 72))
     cont_mid = gen_dir / "prompt_cont_profile.mid"
@@ -2598,7 +2594,7 @@ def test_profile_tokens_warm_start_generate_evaluate_e2e(tmp_path: Path) -> None
     assert "profile=PACE_MODERATE,TEXTURE_BALANCED" in cont_proc.stdout
     _assert_valid_midi(cont_mid, require_notes=True)
 
-    # 4e) Negative guard: passing any profile flag to a 262-vocab checkpoint must fail cleanly.
+    # 4e) Negative guard: passing any profile flag to a non-profile checkpoint must fail cleanly.
     bad_profile_proc = subprocess.run(
         [
             sys.executable,
@@ -2625,7 +2621,7 @@ def test_profile_tokens_warm_start_generate_evaluate_e2e(tmp_path: Path) -> None
     assert "does not include musical profile tokens" in bad_profile_proc.stderr
     assert "--pace" in bad_profile_proc.stderr
 
-    # 5) Evaluate the generated 288-vocab MIDI batch with scripts/evaluate_midi.py.
+    # 5) Evaluate the generated profile-conditioned MIDI batch with scripts/evaluate_midi.py.
     report_path = tmp_path / "profile_metrics.json"
     eval_proc = _run_cli(
         "scripts/evaluate_midi.py",

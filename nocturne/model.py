@@ -27,11 +27,7 @@ DEFAULT_VOCAB_SIZE = PianoTokenizer().vocab_size
 LayerKVCache = tuple[torch.Tensor, torch.Tensor]
 KVCache = list[LayerKVCache]
 
-# Named ctx=2048 presets (RoPE + RMSNorm + SwiGLU, vocab_size=262 reference):
-#   - small:  ~10.7M params (6L / 6H / 384D / 1024FF)
-#   - base:   ~19.4M params (6L / 8H / 512D / 1408FF)
-#   - medium: ~29.1M params (9L / 8H / 512D / 1408FF)
-#   - large:  ~38.7M params (12L / 8H / 512D / 1408FF)
+# Named architecture presets for ModelConfig.from_preset().
 MODEL_PRESETS: dict[str, dict[str, Any]] = {
     "small": {
         "d_model": 384,

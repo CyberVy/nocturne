@@ -81,7 +81,7 @@ def _candidate_local_soundfont_dirs(soundfont_dir: str | Path | None = None) -> 
 
 
 def _find_local_sfz_instruments(local_dir: Path) -> list[Path]:
-    """Return non-empty .sfz files in ``local_dir`` (up to depth 3), preferring full grand banks."""
+    """Return non-empty .sfz files under ``local_dir``, preferring full grand banks."""
     found: list[Path] = []
     for path in sorted(local_dir.rglob("*.sfz")):
         if not path.is_file() or path.stat().st_size == 0:
@@ -89,7 +89,6 @@ def _find_local_sfz_instruments(local_dir: Path) -> list[Path]:
         if len(path.relative_to(local_dir).parts) <= 3:
             found.append(path)
 
-    # Prefer Piano in 162 -> Salamander -> Maestro -> any other .sfz.
     def _rank(p: Path) -> tuple[int, str]:
         lower = str(p).lower()
         if "162" in lower:

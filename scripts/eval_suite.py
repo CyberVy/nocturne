@@ -53,7 +53,7 @@ LENGTH_BUCKET_BOUNDS_SEC: dict[str, tuple[float, float]] = {
 }
 
 DEFAULT_EVAL_SUITE: tuple[SampleSpec, ...] = (
-    # Core composers on LENGTH_MEDIUM with prefix-only decaying CFG (256 tokens)
+    # Core composers on LENGTH_MEDIUM with prefix-only decaying CFG
     SampleSpec("chopin_medium_pcfg_s42", "chopin", "medium", 1.3, 256, 42),
     SampleSpec("chopin_medium_pcfg_s101", "chopin", "medium", 1.3, 256, 101, temperature=0.90),
     SampleSpec("debussy_medium_pcfg_s202", "debussy", "medium", 1.3, 256, 202),
@@ -63,7 +63,7 @@ DEFAULT_EVAL_SUITE: tuple[SampleSpec, ...] = (
     # cfg=1.0 baselines on LENGTH_MEDIUM
     SampleSpec("chopin_medium_cfg1_s708", "chopin", "medium", 1.0, None, 708),
     SampleSpec("uncond_medium_cfg1_s707", "uncond", "medium", 1.0, None, 707),
-    # Multi-bucket adherence: SHORT (<3m) and LONG (6-10m)
+    # Multi-bucket adherence: SHORT and LONG
     SampleSpec("chopin_short_pcfg_s606", "chopin", "short", 1.3, 256, 606),
     SampleSpec("debussy_short_cfg1_s607", "debussy", "short", 1.0, None, 607),
     SampleSpec("beethoven_long_pcfg_s808", "beethoven", "long", 1.3, 256, 808),
@@ -290,7 +290,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--spec-json",
         type=Path,
         default=None,
-        help="Optional JSON file defining custom SampleSpec list (default: built-in 12-sample suite).",
+        help=(
+            f"Optional JSON file defining custom SampleSpec list "
+            f"(default: built-in {len(DEFAULT_EVAL_SUITE)}-sample suite)."
+        ),
     )
     parser.add_argument(
         "--gpus",
@@ -349,7 +352,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--soundfont-dir",
         type=Path,
         default=DEFAULT_LOCAL_SOUNDFONT_DIR,
-        help="SFZ instrument directory (default: data/soundfonts).",
+        help=f"SFZ instrument directory (default: {DEFAULT_LOCAL_SOUNDFONT_DIR}).",
     )
     parser.add_argument("--mp3-bitrate", default="256k", help="MP3 bitrate (default: 256k).")
     parser.add_argument("--keep-wav", action="store_true", help="Keep intermediate .wav files.")

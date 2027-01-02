@@ -432,13 +432,13 @@ def time_stretch_tokens(
 class PianoSequenceDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
     """Memory-mapped PyTorch causal LM dataset over v3 tokenized piano sequences.
 
-    Each item returns ``(input_ids, target_ids)`` of shape ``(context_length,)`` with a
-    conditioning prefix ``[STYLE_TOKEN, (LENGTH_TOKEN,), (*PROFILE_TOKENS)]`` (defaulting to
-    ``use_length_tokens=True, use_profile_tokens=False``). When ``use_profile_tokens=True``,
-    the 6 musical profile tokens (PACE, TEXTURE, VOICING, DYNAMICS, HARMONY, ENERGY) are
-    computed online after pitch-shift and time-stretch augmentations without altering on-disk
-    v3 shards. Prefix target positions ``target_ids[:prefix_len - 1]`` are masked to
-    ``PAD_TOKEN_ID`` so loss is evaluated strictly on music tokens.
+    Each item returns ``(input_ids, target_ids)`` up to ``context_length`` (padded when
+    ``pad_to_context_length=True``) with conditioning prefix
+    ``[STYLE_TOKEN, (LENGTH_TOKEN,), (*PROFILE_TOKENS)]``. When ``use_profile_tokens=True``,
+    musical profile tokens are computed online after pitch-shift and time-stretch
+    augmentations without altering on-disk v3 shards. Prefix target positions
+    ``target_ids[:prefix_len - 1]`` are masked to ``PAD_TOKEN_ID`` so loss is evaluated
+    strictly on music tokens.
 
     All stochastic augmentations (pitch transposition, time-stretch, style/length/profile
     dropout, random-offset cropping, EOS tail oversampling, piece balancing, and

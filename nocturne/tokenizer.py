@@ -1,21 +1,15 @@
-"""Transparent solo-piano MIDI event tokenizer (v3 Compact Vocabulary + Top-80 Composers).
+"""Transparent solo-piano MIDI event tokenizer (v3 compact vocabulary).
 
-Token layout (default config, vocab_size = 262; 257 when include_length_tokens=False;
-288 when include_profile_tokens=True):
-  - Special tokens (3): PAD=0, BOS=1, EOS=2
-  - Style / Composer control tokens (81, IDs 3..83): STYLE_UNCOND (ID 3) +
-    Top-80 canonical piano composers (COMPOSER_BACH..COMPOSER_YOSHIMATSU, IDs 4..83)
-  - NOTE_ON (88, IDs 84..171): MIDI pitches 21..108 (A0..C8)
-  - DURATION (32, IDs 172..203): log-snapped 10ms-grid bins covering 20ms..4000ms
-  - VELOCITY (16, IDs 204..219): evenly spaced centers across MIDI velocity 16..112
-  - TIME_SHIFT (35, IDs 220..254): piecewise 10ms-grid bins covering 10ms..2000ms
-  - PEDAL (2, IDs 255..256): PEDAL_OFF, PEDAL_ON for sustain pedal (CC64)
-  - Optional static global Length-bucket control tokens (5, IDs 257..261 when
-    include_length_tokens=True): LENGTH_UNSPEC, LENGTH_SHORT (<3m),
-    LENGTH_MEDIUM (3-6m), LENGTH_LONG (6-10m), LENGTH_EPIC (>=10m)
-  - Optional static musical Profile control tokens (26, IDs 262..287 when
-    include_profile_tokens=True): PACE (4), TEXTURE (4), VOICING (4),
-    DYNAMICS (4), HARMONY (4), ENERGY (6), each starting with *_UNSPEC
+Token block order:
+  - Special tokens: PAD, BOS, EOS
+  - Style / Composer control tokens: STYLE_UNCOND + canonical COMPOSER_* tokens
+  - NOTE_ON: 88-key piano pitches (A0..C8, MIDI 21..108)
+  - DURATION: log-snapped duration bins
+  - VELOCITY: evenly spaced MIDI velocity bins
+  - TIME_SHIFT: piecewise time-shift bins
+  - PEDAL: PEDAL_OFF, PEDAL_ON for sustain pedal (CC 64)
+  - Optional static global LENGTH_* piece-duration buckets
+  - Optional static musical profile control tokens (each group starting with *_UNSPEC)
 """
 
 from __future__ import annotations
@@ -41,7 +35,7 @@ BOS_TOKEN_ID = 1
 EOS_TOKEN_ID = 2
 NUM_SPECIAL_TOKENS = 3
 
-# Top-80 canonical piano composers ranked across MAESTRO + ATEPP + Aria-MIDI (excluding Yaskawa).
+# Canonical piano composers supported as explicit style control tokens.
 COMPOSER_TOKEN_NAMES: tuple[str, ...] = (
     "COMPOSER_BACH",
     "COMPOSER_BEETHOVEN",
@@ -133,9 +127,7 @@ _STYLE_NAME_TO_ID: dict[str, int] = {
     name: STYLE_TOKEN_OFFSET + idx for idx, name in enumerate(STYLE_TOKEN_NAMES)
 }
 
-# Piecewise 10ms-grid time-shift bins (35 bins, 10ms..2000ms):
-#   10..120 step 10 (12), 140..240 step 20 (6), 280..400 step 40 (4),
-#   450..600 step 50 (4), 700..1000 step 100 (4), 1200..2000 step 200 (5).
+# Piecewise time-shift bins: finer resolution for microtiming, coarser for long pauses.
 DEFAULT_TIME_SHIFT_BINS_MS: tuple[int, ...] = (
     10,
     20,
@@ -181,7 +173,7 @@ LENGTH_TOKEN_NAMES: tuple[str, ...] = (
     "LENGTH_LONG",
     "LENGTH_EPIC",
 )
-# Global piece duration bucket upper bounds in milliseconds: <3m, 3-6m, 6-10m, >=10m.
+# Upper duration bounds (ms) for LENGTH_* buckets; values >= last bound map to LENGTH_EPIC.
 LENGTH_BUCKET_BOUNDS_MS: tuple[tuple[str, int], ...] = (
     ("LENGTH_SHORT", 180_000),
     ("LENGTH_MEDIUM", 360_000),
@@ -587,9 +579,9 @@ def normalize_composer_name(composer: str | None) -> str:
 def composer_to_style_name(composer: str | None) -> str:
     """Map a composer name or style alias to its canonical style token name.
 
-    Resolves all Top-80 canonical composers (including transliterations and aliases) to
-    ``COMPOSER_<NAME>`` and maps blank, unconditional, or unmapped composers directly to
-    ``STYLE_UNCOND``.
+    Resolves all canonical composers in ``COMPOSER_TOKEN_NAMES`` (including transliterations
+    and aliases) to ``COMPOSER_<NAME>`` and maps blank, unconditional, or unmapped composers
+    directly to ``STYLE_UNCOND``.
     """
     canonical = normalize_composer_name(composer)
     if not canonical:
@@ -896,7 +888,7 @@ class PianoTokenizer:
 
     @property
     def prefix_length(self) -> int:
-        """Number of static conditioning prefix tokens before BOS (1, 2, or 8)."""
+        """Number of static conditioning prefix tokens before BOS."""
         return (
             1
             + int(self.has_length_tokens)
@@ -1013,7 +1005,7 @@ class PianoTokenizer:
         return self._name_to_id[resolve_profile_name(group, value)]
 
     def profile_unspec_tokens(self) -> tuple[int, ...]:
-        """Return all 6 *_UNSPEC profile token IDs in PROFILE_GROUP_ORDER."""
+        """Return all *_UNSPEC profile token IDs in PROFILE_GROUP_ORDER."""
         if not self.has_profile_tokens:
             raise ValueError("Tokenizer does not include profile tokens")
         return tuple(self.profile_unspec_ids[group] for group in PROFILE_GROUP_ORDER)
@@ -1021,7 +1013,7 @@ class PianoTokenizer:
     def profiles_to_tokens(
         self, profiles: Mapping[str, str | None] | None = None
     ) -> tuple[int, ...]:
-        """Resolve a mapping of profile group -> alias into 6 token IDs in prefix order."""
+        """Resolve a mapping of profile group -> alias into token IDs in PROFILE_GROUP_ORDER."""
         if not self.has_profile_tokens:
             raise ValueError("Tokenizer does not include profile tokens")
         if profiles is None:

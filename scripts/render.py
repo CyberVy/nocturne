@@ -87,7 +87,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--soundfont-dir",
         type=Path,
         default=DEFAULT_LOCAL_SOUNDFONT_DIR,
-        help="Directory for cached SFZ instruments (default: data/soundfonts).",
+        help=f"Directory for cached SFZ instruments (default: {DEFAULT_LOCAL_SOUNDFONT_DIR}).",
     )
     parser.add_argument(
         "--sample-rate",

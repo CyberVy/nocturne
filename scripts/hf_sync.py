@@ -104,10 +104,11 @@ def _materialize_file(cached_path: Path, dest_path: Path, *, move_source: bool =
 def _build_dataset_card(local_dir: Path) -> str:
     meta_path = local_dir / "metadata.json"
     stats_block = ""
+    vocab_size: Any = "see metadata.json"
     if meta_path.is_file():
         try:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            vocab_size = meta.get("vocab_size", 262)
+            vocab_size = meta.get("vocab_size", vocab_size)
             splits = meta.get("splits", {})
             rows: list[str] = []
             for split_name in ("train", "validation", "test"):
@@ -151,8 +152,8 @@ autoregressive PianoTransformer models.
 {stats_block}
 ## Format
 
-- `*.tokens.npy`: contiguous `uint16` token ID stream (`vocab_size=262`, Top-80 classical composers
-  + compact pitch/velocity/duration/time-shift bins + static `LENGTH_*` piece buckets)
+- `*.tokens.npy`: contiguous `uint16` token ID stream (`vocab_size={vocab_size}`, canonical
+  composers + compact pitch/velocity/duration/time-shift bins + static `LENGTH_*` piece buckets)
 - `*.offsets.npy`: `int64` sequence boundary offsets into `*.tokens.npy`
 - `*.styles.npy`: per-sequence style/composer token IDs
 - `metadata.json`: tokenizer schema configuration and split statistics
@@ -191,12 +192,12 @@ library_name: pytorch
 # Nocturne PianoTransformer Checkpoints
 
 Decoder-only PyTorch Transformer checkpoints (RoPE + RMSNorm + SwiGLU, 88-key expressive solo piano
-with sustain pedal, velocity, micro-timing, Top-80 composer conditioning, and piece-length
+with sustain pedal, velocity, micro-timing, composer conditioning, and piece-length
 conditioning) trained with [Nocturne](https://github.com/CyberVy/nocturne).
 
 ## Repository Layout
 
-Each training stage lives in its own subdirectory (for example `large-s1-ctx2048/`):
+Each training run lives in its own subdirectory (for example `large-ctx16384/`):
 
 - `best_inference.pt`: compact FP16 inference weights (recommended for generation)
 - `latest.pt`: full FP32 training checkpoint (model + optimizer + scaler) for seamless resume

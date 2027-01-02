@@ -16,7 +16,7 @@ from nocturne.train import TrainConfig, train
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Train PianoTransformer from scratch on tokenized MAESTRO shards."
+        description="Train, resume, or warm-start PianoTransformer on tokenized uint16 shards."
     )
     parser.add_argument(
         "--token-dir",
@@ -34,7 +34,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--preset",
         choices=sorted(MODEL_PRESETS),
         default="base",
-        help="Named model size preset (default: base ~19.4M; medium ~29.1M; large ~38.7M).",
+        help="Named model size preset (default: base).",
     )
     parser.add_argument("--d-model", type=int, default=None, help="Override preset d_model.")
     parser.add_argument("--n-heads", type=int, default=None, help="Override preset n_heads.")
@@ -98,18 +98,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--no-length-tokens",
         action="store_true",
-        help=(
-            "Disable static global LENGTH_* prefix tokens "
-            "(257-token v3 layout instead of default 262)."
-        ),
+        help="Disable static global LENGTH_* prefix tokens.",
     )
     parser.add_argument(
         "--use-profile-tokens",
         action="store_true",
-        help=(
-            "Enable 6-group static musical profile prefix tokens "
-            "(288-token v3 layout; requires length tokens)."
-        ),
+        help="Enable static musical profile prefix tokens (requires length tokens).",
     )
     parser.add_argument(
         "--profile-dropout-prob",
@@ -125,7 +119,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.10,
         help=(
-            "Train-only probability of dropping all 6 profile prefix tokens jointly to "
+            "Train-only probability of dropping all profile prefix tokens jointly to "
             "*_UNSPEC (default: 0.10)."
         ),
     )
