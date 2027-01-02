@@ -27,7 +27,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=Path("checkpoints/phase2_v3"),
+        default=Path("checkpoints/nocturne"),
         help="Directory for latest.pt, best.pt, best_inference.pt, and metrics.jsonl.",
     )
     parser.add_argument(

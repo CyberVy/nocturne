@@ -15,8 +15,8 @@ from typing import Any
 DEFAULT_DATA_REPO = os.environ.get("NOCTURNE_HF_DATA_REPO", "eramth/nocturne-dataset")
 DEFAULT_MODEL_REPO = os.environ.get("NOCTURNE_HF_MODEL_REPO", "eramth/nocturne")
 DEFAULT_TOKEN_DIR = "data/tokens_v3_multi"
-DEFAULT_RUN_DIR = "checkpoints/v3_large_s1_ctx2048"
-DEFAULT_CKPT_SUBPATH = "large-s1-ctx2048"
+DEFAULT_RUN_DIR = "checkpoints/nocturne"
+DEFAULT_CKPT_SUBPATH = "nocturne"
 
 TOKEN_SHARD_FILES = (
     "metadata.json",

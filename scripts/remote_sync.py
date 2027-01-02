@@ -393,7 +393,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--run-dir",
         required=True,
-        help="Run directory relative to workspace root (e.g., checkpoints/phase4_5_ctx12288_clock).",
+        help="Run directory relative to workspace root (e.g., checkpoints/large_ctx16384).",
     )
     parser.add_argument(
         "--remote-dir",

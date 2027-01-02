@@ -2254,8 +2254,8 @@ def test_silence_and_pedal_guards_cli(tmp_path: Path) -> None:
         assert proc.returncode != 0, f"Expected failure for {bad_args}, got rc=0"
 
 
-def test_stage5_profile_tokens_warm_start_generate_evaluate_e2e(tmp_path: Path) -> None:
-    """Black-box CPU E2E test for Stage 5 musical profile tokens (vocab_size 262 -> 288):
+def test_profile_tokens_warm_start_generate_evaluate_e2e(tmp_path: Path) -> None:
+    """Black-box CPU E2E test for musical profile tokens (vocab_size 262 -> 288):
     - On-disk v3 uint16 shards stay 262-vocab (include_profile_tokens=False)
     - 262-vocab base train -> 262 -> 288 --init-from warm-start (--use-profile-tokens)
     - 288-vocab --auto-resume
@@ -2351,7 +2351,7 @@ def test_stage5_profile_tokens_warm_start_generate_evaluate_e2e(tmp_path: Path) 
     assert bad_train_proc.returncode != 0
 
     # 2) Warm-start 262 -> 288 with online post-augmentation profile labeling.
-    profile_dir = tmp_path / "ckpt_stage5_288"
+    profile_dir = tmp_path / "ckpt_profile_288"
     profile_train_common = [
         "--token-dir",
         str(token_dir),
@@ -2626,7 +2626,7 @@ def test_stage5_profile_tokens_warm_start_generate_evaluate_e2e(tmp_path: Path) 
     assert "--pace" in bad_profile_proc.stderr
 
     # 5) Evaluate the generated 288-vocab MIDI batch with scripts/evaluate_midi.py.
-    report_path = tmp_path / "stage5_metrics.json"
+    report_path = tmp_path / "profile_metrics.json"
     eval_proc = _run_cli(
         "scripts/evaluate_midi.py",
         str(gen_dir),
@@ -2665,14 +2665,14 @@ def test_stage5_profile_tokens_warm_start_generate_evaluate_e2e(tmp_path: Path) 
         "--all-profile-dropout-prob",
         "0.15",
         "--init-from",
-        "checkpoints/stage4/best_inference.pt",
+        "checkpoints/base_262/best_inference.pt",
         "--dry-run",
     )
     assert "=== DRY RUN REMOTE SCRIPT ===" in dry_on_proc.stdout
     assert "--use-profile-tokens" in dry_on_proc.stdout
     assert "--profile-dropout-prob 0.3" in dry_on_proc.stdout
     assert "--all-profile-dropout-prob 0.15" in dry_on_proc.stdout
-    assert "--init-from checkpoints/stage4/best_inference.pt" in dry_on_proc.stdout
+    assert "--init-from checkpoints/base_262/best_inference.pt" in dry_on_proc.stdout
 
     dry_off_proc = _run_cli(
         "scripts/remote_run.py",

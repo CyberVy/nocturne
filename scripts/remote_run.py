@@ -17,10 +17,10 @@ from pathlib import Path
 DEFAULT_REMOTE_SUBDIR = "nocturne"
 REMOTE_DIR_ENV_VAR = "NOCTURNE_REMOTE_DIR"
 DEFAULT_TOKEN_DIR = "data/tokens_v3_multi"
-DEFAULT_RUN_DIR = "checkpoints/v3_large_s1_ctx2048"
+DEFAULT_RUN_DIR = "checkpoints/nocturne"
 DEFAULT_HF_DATA_REPO = os.environ.get("NOCTURNE_HF_DATA_REPO", "eramth/nocturne-dataset")
 DEFAULT_HF_MODEL_REPO = os.environ.get("NOCTURNE_HF_MODEL_REPO", "eramth/nocturne")
-DEFAULT_HF_CKPT_SUBPATH = "large-s1-ctx2048"
+DEFAULT_HF_CKPT_SUBPATH = "nocturne"
 CODE_DIRS = ("nocturne", "scripts")
 TOKEN_SHARD_FILES = (
     "metadata.json",
@@ -1267,7 +1267,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument(
         "--output-dir",
         required=True,
-        help="Eval output directory relative to workspace root (e.g., outputs/eval_s1_step5000).",
+        help="Eval output directory relative to workspace root (e.g., outputs/eval_run).",
     )
     p_eval.add_argument("--local-dir", default=None, help="Override local pull destination.")
     p_eval.add_argument(

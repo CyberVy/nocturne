@@ -402,7 +402,7 @@ def compute_onset_and_voicing_stats(
     """Group note-ons within ``cluster_sec`` and compute chordal & top-voice voicing metrics.
 
     Expects time-ordered parallel arrays ``(onset_times, pitches, velocities)``.
-    Shared pure core usable by both MIDI analysis and future token-stream labeling.
+    Shared pure core used by both MIDI analysis and token-stream profiling.
     """
     n = len(onset_times)
     if n == 0:
